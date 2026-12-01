@@ -5,10 +5,11 @@ This reference describes how to use the KROM ENGINE API.
 The focus is on the direct engine path:
 - engine initialization and the frame loop
 - platform window and input
-- backend selection (DX11 / DX12 / OpenGL / Vulkan)
+- backend selection (DX11 / Vulkan)
 - render features / AddOns
 - ECS usage
 - mesh and material setup
+- gameplay: scripts (§15), physics (§16), scenes and prefabs (§17), audio (§18)
 
 For architecture and high-level usage flow, see the API Overview.
 
@@ -16,13 +17,14 @@ For architecture and high-level usage flow, see the API Overview.
 > the types live in `engine::platform` (window/input), `engine::renderer`
 > (`PlatformRenderLoop`, `RenderSystem`, `MaterialSystem`, `RenderView`,
 > `DeviceFactory`), `engine::ecs` (`World`, `ComponentMetaRegistry`), `engine`
-> (core components, `Scene`), and the AddOns under `engine::addons::*` /
-> `engine::renderer::addons::*`. AddOn component types and their
+> (core components, `Scene`), `engine::math` (`Vec3`, `Mat4`, ...), and the AddOns under
+> `engine::addons::*` / `engine::renderer::addons::*`. AddOn component types and their
 > `Register…Components` functions live directly in `engine`; only feature factories
 > and AddOn helpers sit in the AddOn namespaces.
 >
-> All signatures below are taken from the current headers. Where a subsystem is only
-> summarized (asset loading), that is called out explicitly rather than invented.
+> All signatures below are taken from the current headers; listings are shortened to the
+> members you normally use. Where a subsystem is only summarized (asset loading), that is
+> called out explicitly rather than invented.
 
 ---
 
@@ -30,11 +32,12 @@ For architecture and high-level usage flow, see the API Overview.
 
 KROM does not expose a single Win32 window class. Windowing goes through a
 platform-neutral abstraction (`IPlatform` creates an `IWindow`); concrete platforms
-are Win32, GLFW/Linux, and a headless platform for tests.
+are Win32 (`platform::win32::Win32Platform`), GLFW (`platform::GLFWPlatform`), and a
+headless platform for tests (`NullPlatform`).
 
 ### `platform::WindowDesc`
 
-Configures the window and (optionally) the OpenGL context hints.
+Configures the window.
 
 ```cpp
 struct WindowDesc
@@ -43,17 +46,13 @@ struct WindowDesc
     uint32_t    height            = 720u;
     bool        visible           = true;
     bool        resizable         = true;
+    bool        decorated         = true;   // false: no OS frame/title bar (app draws its own)
     WindowMode  windowMode        = WindowMode::Windowed;
     uint32_t    framebufferWidth  = 1280u;
     uint32_t    framebufferHeight = 720u;
     std::string title             = "KROM Engine";
-
-    bool openglContext      = false;   // OpenGL backend only
-    int  openglMajor        = 4;
-    int  openglMinor        = 1;
-    bool openglDebugContext = false;
-
-    bool vsync = true;
+    MonitorRect monitor{};                  // invalid (default): the platform decides
+    bool        vsync             = true;
 };
 
 enum class WindowMode { Windowed, Maximized, BorderlessWindowed, Fullscreen };
@@ -61,7 +60,7 @@ enum class WindowMode { Windowed, Maximized, BorderlessWindowed, Fullscreen };
 
 ### `platform::IWindow`
 
-Platform-neutral window interface.
+Platform-neutral window interface (shortened).
 
 ```cpp
 class IWindow
@@ -77,12 +76,23 @@ public:
     virtual void        Resize(uint32_t width, uint32_t height) = 0;
     virtual void        SetTitle(const char* title);
 
+    // Window state (defaults are no-ops on platforms without support):
+    virtual void SetResizable(bool resizable);
+    virtual void Maximize();
+    virtual void Minimize();
+    virtual void Restore();
+    virtual bool IsWindowMaximized() const;
+    virtual void SetDecorated(bool decorated);
+    virtual bool IsDecorated() const;
+    virtual void SetCaptionArea(int32_t x, int32_t y, int32_t width, int32_t height); // drag region for undecorated windows
+
     virtual NativeWindowHandle GetNativeWindowHandle() const = 0; // typed: Win32 HWND / GLFW window
     virtual uint32_t    GetWidth() const = 0;
     virtual uint32_t    GetHeight() const = 0;
     virtual uint32_t    GetFramebufferWidth() const;
     virtual uint32_t    GetFramebufferHeight() const;
     virtual float       GetDPIScale() const;
+    virtual double      GetRefreshRateHz() const;   // 0 if unknown
     virtual const char* GetBackendName() const = 0;
     virtual std::vector<std::filesystem::path> ConsumeDroppedFiles();
 };
@@ -108,12 +118,13 @@ public:
     virtual IWindow*         CreateWindow(const WindowDesc& desc) = 0;
     virtual IInput*          GetInput() = 0;
     virtual IThreadFactory*  GetThreadFactory() = 0;
-    virtual void             GetPrimaryMonitorSize(uint32_t& w, uint32_t& h) const;
+    virtual void             GetPrimaryMonitorSize(uint32_t& w, uint32_t& h) const; // 0/0 if unknown
+    virtual bool             GetStartupMonitor(MonitorRect& out) const;            // monitor under the cursor
 };
 ```
 
-You pass an `IPlatform&` into `PlatformRenderLoop::Initialize`; the loop creates the
-window through it.
+You call `Initialize()` yourself, then pass the `IPlatform&` into
+`PlatformRenderLoop::Initialize`; the loop creates the window through it.
 
 ---
 
@@ -122,7 +133,7 @@ window through it.
 KROM input is **instance-based** (no global/static input state). You obtain the active
 `IInput` from the platform, or via `loop.GetInput()`.
 
-### `platform::Key` / `platform::MouseButton`
+### `platform::Key` / `platform::MouseButton` / `platform::GamepadButton`
 
 ```cpp
 enum class Key : uint16_t {
@@ -138,6 +149,11 @@ enum class Key : uint16_t {
 };
 
 enum class MouseButton : uint8_t { Left, Right, Middle, X1, X2, Count };
+
+enum class GamepadButton : uint8_t {
+    None, South, East, West, North, LeftBumper, RightBumper, Back, Start,
+    LeftStick, RightStick, DpadUp, DpadRight, DpadDown, DpadLeft, Count
+};
 ```
 
 ### `platform::IInput`
@@ -168,9 +184,16 @@ public:
     virtual int32_t MouseDeltaX() const = 0;
     virtual int32_t MouseDeltaY() const = 0;
     virtual float   MouseScrollDelta() const = 0;
+    virtual MousePosition GetMousePosition() const;
     virtual void    SetCursorMode(bool captured, bool hidden);
+
+    // Event queue and gamepad (default: nothing):
+    virtual bool PollEvent(InputEvent& outEvent);
+    virtual bool GamepadDown(GamepadButton) const;
 };
 ```
+
+`IsKeyPressed` / `IsMouseButtonPressed` are aliases for `KeyDown` / `MouseButtonDown`.
 
 ### Example
 
@@ -181,7 +204,7 @@ if (input->KeyDown(platform::Key::Left))   { /* continuous movement */ }
 if (input->KeyHit(platform::Key::Space))   { /* one-shot action     */ }
 ```
 
-> `BeginFrame()` is invoked by the platform/loop each frame; you normally only query.
+> `BeginFrame()` is invoked by the platform layer each frame; you normally only query.
 
 ---
 
@@ -191,12 +214,12 @@ Backends are registered as factories and selected by an enum at initialization t
 
 ```cpp
 // engine::renderer::DeviceFactory
-enum class BackendType { Null, DirectX11, DirectX12, OpenGL, Vulkan };
+enum class BackendType { Null, DirectX11, DirectX12, Vulkan };
 ```
 
 - `Null` — headless/no-op device (tests, CI).
-- `DirectX11`, `DirectX12`, `Vulkan` — modern HLSL path backends.
-- `OpenGL` — isolated 4.1 legacy path (macOS).
+- `DirectX11`, `Vulkan` — the two shipped rendering backends (HLSL shaders for both).
+- `DirectX12` — reserved in the enum; no backend is registered for it.
 
 You pass the chosen `BackendType` into `PlatformRenderLoop::Initialize`. Device details
 are described by `IDevice::DeviceDesc`:
@@ -208,8 +231,6 @@ struct DeviceDesc
     bool        enableGpuValidation = false;
     uint32_t    adapterIndex        = 0u;   // which adapter to use
     std::string appName;
-    int  openglMajor = 4, openglMinor = 1;  // OpenGL only
-    bool openglDebugContext = false;
 };
 ```
 
@@ -251,25 +272,27 @@ public:
 
     void SetPreRenderCallback(std::function<void(float dt)> cb); // animation/physics/AI
 
-    bool             ShouldExit() const noexcept;
+    bool               ShouldExit() const noexcept;
     platform::IWindow* GetWindow() const noexcept;
     platform::IInput*  GetInput()  const noexcept;
-    RenderSystem&    GetRenderSystem() noexcept;
+    RenderSystem&      GetRenderSystem() noexcept;
 };
 ```
 
 ### Functions
 
 - `Initialize(...)` — creates window + device + swapchain and brings the renderer up.
-  Register your render features **before** calling this (see §5).
+  The platform must already be initialized. Register your render features **before**
+  calling this (see §5).
 - `Tick(world, materials, view, timing)` — pumps events and renders one frame from the
-  current ECS state. Returns `false` when the window has been closed, when the frame
-  could not be rendered, or when platform/window/input are missing. Use `ShouldExit()`
-  to tell "window closed" apart from a failed frame.
+  current ECS state. Returns `false` when the window has been closed (nothing is
+  rendered in that call), when the frame could not be rendered, or when
+  platform/window/input are missing. Use `ShouldExit()` to tell "window closed" apart
+  from a failed frame.
 - `SetPreRenderCallback(cb)` — runs once per frame after event pumping and before
   rendering; this is where game-side systems (animation, physics, AI) advance.
 - `GetRenderSystem()` — access point for feature registration and stats.
-- `Shutdown()` — clean teardown (safe at end of run).
+- `Shutdown()` — clean teardown (safe at end of run). It does not shut down the platform.
 
 ---
 
@@ -285,6 +308,8 @@ rs.RegisterFeature(addons::lighting::CreateLightingFeature());
 rs.RegisterFeature(renderer::addons::forward::CreateForwardFeature());   // or Forward+ via config
 ```
 
+`RegisterFeature` returns `bool` (`false` for a null feature or after `Initialize`).
+
 Forward+ and bloom are options of the forward feature:
 
 ```cpp
@@ -294,6 +319,11 @@ cfg.enableBloom = true;     // default false
 rs.RegisterFeature(renderer::addons::forward::CreateForwardFeature(cfg));
 ```
 
+`ForwardFeatureConfig` also carries the clear color, `enableEnvironmentBackground`,
+the bloom parameters, and shared settings objects (`tonemapSettings`,
+`autoExposureStatus`, `msaaSettings`, `postAASettings`, `shadingSettings`) that the
+owner can change at runtime.
+
 Verified feature factories and their namespaces:
 
 | Factory | Namespace | Purpose |
@@ -301,10 +331,14 @@ Verified feature factories and their namespaces:
 | `CreateMeshRendererFeature()` | `engine::addons::mesh_renderer` | mesh extraction/draw |
 | `CreateLightingFeature()` | `engine::addons::lighting` | light extraction |
 | `CreateForwardFeature(config = {})` | `engine::renderer::addons::forward` | forward render pipeline (Forward+ via config) |
-| `CreateShadowFeature(config = {})` | `engine::addons::shadow` | shadow maps / CSM (`ShadowFeatureConfig`: `maxShadowLights`, `maxShadowViews`, `maxShadowAtlasResolution`) |
+| `CreateShadowFeature(config = {})` | `engine::addons::shadow` | cached shadow maps / CSM (`ShadowFeatureConfig`: `maxShadowLights`, `maxShadowViews`, `maxShadowAtlasResolution`, `quality`) |
 | `CreateGtaoFeature(outResources = nullptr)` | `engine::renderer::addons::gtao` | GTAO ambient occlusion |
-| `CreateOutlineFeature(getSelected, shouldOutline)` | `engine::renderer::addons::outline` | screen-space selection outline (HLSL only) |
-| `CreateEditorFeature(callbacks)` | editor AddOn | ImGui editor integration |
+| `CreateContactShadowFeature(outResources = nullptr)` | `engine::renderer::addons::contact_shadow` | screen-space contact shadows for one directional light |
+| `CreateSsrFeature(outResources = nullptr)` | `engine::renderer::addons::ssr` | screen-space reflections |
+| `CreateProbeFeature(outRuntime = nullptr)` | `engine::addons::probes` | local reflection probes |
+| `CreateSurfaceCacheFeature(outResources)` | `engine::renderer::addons::surface_cache` | global illumination (surface cache) |
+| `CreateOutlineFeature(getSelected, shouldOutlineEntity)` | `engine::renderer::addons::outline` | screen-space selection outline |
+| `CreateEditorFeature(callbacks)` | `engine::renderer::addons::editor` | ImGui editor integration |
 
 Registration order matters only in that all features must be registered **before**
 `Initialize`; `RegisterFeature` after `Initialize` is rejected with an error. After a
@@ -313,15 +347,18 @@ frame, read back stats via `loop.GetRenderSystem().GetStats()`.
 The remaining shipped AddOns are **not** render features. They contribute component
 metas (`RegisterAnimationComponents`, `RegisterParticleComponents`,
 `RegisterPrefabInstanceComponent`, `RegisterPhysicsComponents`,
-`RegisterAudioComponents`, …) and/or helper functions and services — e.g. the camera
-AddOn provides `addons::camera::BuildPrimaryRenderView(...)` /
-`BuildRenderViewFromCamera(...)` instead of a feature.
+`RegisterAudioComponents`, `RegisterProbeComponents`, `RegisterPostProcessComponents`,
+…) and/or helper functions and services — e.g. the camera AddOn provides
+`addons::camera::BuildPrimaryRenderView(...)` / `BuildRenderViewFromCamera(...)`
+instead of a feature.
 
 > Bloom and tonemapping are **not** separate user features — they are stages of the
 > standard forward frame. Bloom requires **both** `ForwardFeatureConfig::enableBloom = true`
 > (default `false`) and `RenderView::enableBloom` (default `true`) for that view.
-> Tonemapping is driven by the tonemap material (see §12). GTAO ambient occlusion is
-> gated by `RenderView::enableAmbientOcclusion`; shadows by `RenderView::enableShadows`.
+> Tonemapping uses the default tonemap material (see §12). The per-view toggles only
+> switch features that are registered: `RenderView::enableAmbientOcclusion` needs the
+> GTAO feature, `enableShadows` the shadow feature, `enableScreenSpaceReflections` the
+> SSR feature, and `enableSelectionOutline` the outline feature.
 
 ---
 
@@ -346,7 +383,7 @@ RegisterLightingComponents(registry);
 class World
 {
 public:
-    explicit World(ComponentMetaRegistry& registry);   // no default ctor
+    explicit World(ComponentMetaRegistry& registry);   // no default ctor, not copyable
 
     EntityID CreateEntity();
     void     DestroyEntity(EntityID id);
@@ -354,12 +391,15 @@ public:
     size_t   EntityCount() const noexcept;
 
     template<typename T, typename... Args> T& Add(EntityID id, Args&&...);
-    template<typename T> void   Remove(EntityID id);
-    template<typename T> T*      Get(EntityID id) noexcept;
+    template<typename T> void    Remove(EntityID id);
+    template<typename T> void    SetComponent(EntityID id, T component);
+    template<typename T> T*      Get(EntityID id) noexcept;          // const overload too
     template<typename T> bool    Has(EntityID id) const noexcept;
 
-    template<typename... Ts, typename Func> void View(Func&& func);   // iterate matches
+    template<typename... Ts, typename Func> void View(Func&& func);   // iterate matches (const overload too)
     template<typename Func> void ForEachAlive(Func&& func) const;
+
+    void SetEntityDestroyedCallback(std::function<void(EntityID)> callback);
 };
 ```
 
@@ -401,7 +441,7 @@ struct TransformComponent
     Vec3 localScale{1,1,1};
     bool inheritParentScale = true;
     bool dirty = true;
-    uint32_t localVersion, worldVersion, parentWorldVersion;
+    uint32_t localVersion = 1u, worldVersion = 0u, parentWorldVersion = 0u;
 
     void SetEulerDeg(float pitch, float yaw, float roll) noexcept;
     void RotateLocalEulerDeg(float pitch, float yaw, float roll) noexcept;
@@ -438,7 +478,9 @@ struct BoundsComponent
 ```
 
 Other core components: `ParentComponent`, `ChildrenComponent`, `NameComponent`,
-`GuidComponent`, `OBBComponent`, `ActiveComponent`, `TagComponent`.
+`GuidComponent`, `OBBComponent`, `ColliderComponent` (list of collider shapes, see §16),
+`ActiveComponent`, `VisibilityComponent`, `TagComponent`, `FolderComponent` (hierarchy
+folder without transform).
 
 ---
 
@@ -455,6 +497,9 @@ struct MeshComponent
     bool        receiveShadows = true;
     uint32_t    layerMask      = renderer::LAYER_DEFAULT;
     std::string meshAssetPath;   // "model.glb#mesh/<i>" or "mesh.kmesh"
+
+    MeshComponent() = default;
+    explicit MeshComponent(MeshHandle m);
 };
 ```
 
@@ -465,15 +510,24 @@ Supports an entity-wide material plus per-submesh slot overrides.
 ```cpp
 struct MaterialComponent
 {
-    struct SlotOverride { uint32_t submeshIndex; MaterialHandle material; std::string materialAssetPath; };
+    struct SlotOverride
+    {
+        uint32_t       submeshIndex = 0u;
+        MaterialHandle material;
+        std::string    materialAssetPath;
+        std::string    materialOverrideSource;
+    };
 
     MaterialHandle material;            // entity-wide
     uint32_t       submeshIndex = 0u;
     std::string    materialAssetPath;
+    std::string    materialOverrideSource;   // persistent, entity-local material parameters
     std::string    baseColorTexturePath;
     std::vector<SlotOverride> slotOverrides;
 
-    const SlotOverride* FindSlotOverride(uint32_t index) const noexcept;
+    MaterialComponent() = default;
+    explicit MaterialComponent(MaterialHandle m);
+    const SlotOverride* FindSlotOverride(uint32_t index) const noexcept;   // non-const overload too
 };
 ```
 
@@ -485,6 +539,7 @@ struct CameraComponent
     ProjectionType projection   = ProjectionType::Perspective; // or Orthographic
     float fovYDeg   = 60.f, nearPlane = 0.1f, farPlane = 1000.f;
     float orthoSize = 10.f, aspectRatio = 16.f/9.f;
+    uint32_t renderLayer = 0u;
     uint32_t cullingMask = /* all except editor-gizmo layers */;
     bool isMainCamera = false;
     BackgroundMode backgroundMode = BackgroundMode::ClearColor;
@@ -531,13 +586,23 @@ struct RenderView
     float ambientIntensity = 1.f;
     float nearPlane = 0.1f, farPlane = 1000.f;
     uint32_t debugFlags = 0u;
-    uint32_t visibilityLayerMask = LAYER_ALL;
-    uint32_t lightLayerMask      = LAYER_ALL;
+    uint32_t visibilityLayerMask   = LAYER_ALL;
+    uint32_t lightLayerMask        = LAYER_ALL & ~LAYER_EDITOR_PREVIEW_MASK;
+    uint32_t lightLayerExcludeMask = LAYER_NONE;
     BackgroundMode backgroundMode = BackgroundMode::ClearColor;
     bool enableBloom = true;
     bool enableShadows = true;
     bool enableAmbientOcclusion = true;
+    bool enableDepthPrepass = false;        // main views opt in; runs only if an AddOn needs it
     std::array<float,4> clearColor{0.3f,0.3f,0.3f,1.f};
+
+    // Optional (editor viewport): render the scene into this target at its own size.
+    RenderTargetHandle sceneOutputRT;
+    TextureHandle      sceneOutputTex;
+    uint32_t sceneOutputWidth = 0u, sceneOutputHeight = 0u;
+
+    bool enableSelectionOutline = true;
+    bool enableScreenSpaceReflections = true;
 };
 ```
 
@@ -569,6 +634,10 @@ struct MeshAsset : AssetBase
     std::vector<SubMeshData>    submeshes;
     std::vector<MaterialHandle> materialHandles; // index == SubMeshData::materialIndex
     GpuUploadStatus gpuStatus{};
+    uint64_t geometryRevision = 0u;
+    bool generateMissingNormals = true;
+
+    bool HasSkinning() const noexcept;
     void ComputeBounds(Vec3& outMin, Vec3& outMax) const;
 };
 ```
@@ -589,19 +658,23 @@ class AssetPipeline
 public:
     AssetPipeline(AssetRegistry& registry,
                   renderer::IDevice* device = nullptr,
-                  platform::IFilesystem* fs = nullptr);
+                  platform::IFilesystem* fs = nullptr);   // nullptr: StdFilesystem
 
+    void SetJobSystem(jobs::JobSystem* jobSystem) noexcept;  // optional worker pool for shader caches
     void SetAssetRoot(const std::filesystem::path& root);
 
     // Importers are format-agnostic; ImportBundle() picks by extension.
     void RegisterMeshImporter(std::unique_ptr<IAssetImporter> importer);
-    ImportedAssetBundle ImportBundle(const std::string& path);   // .glb/.fbx/.obj/.usd...
+    ImportedAssetBundle ImportBundle(const std::string& path);
+    bool HasMeshImporterFor(const std::string& path) const;
 
     MeshHandle     LoadMesh(const std::string& path);
-    TextureHandle  LoadTexture(const std::string& path);
+    TextureHandle  LoadTexture(const std::string& path,
+                               TextureLoadRole role = TextureLoadRole::Auto); // Auto, LinearData, NormalMap
     ShaderHandle   LoadShader(const std::string& path,
                               ShaderStage fallbackStage = ShaderStage::Vertex);
     MaterialHandle LoadMaterial(const std::string& path);
+    MaterialHandle LoadMaterialSource(const std::string& source);
     bool           LoadScene(const std::string& path, Scene& scene);
 
     void PollHotReload();             // re-import changed source files
@@ -612,6 +685,8 @@ public:
     ShaderHandle  GetGpuShader(ShaderHandle) const noexcept;
 };
 ```
+
+The load functions are `[[nodiscard]]`.
 
 ### Typical asset setup
 
@@ -629,54 +704,59 @@ pipeline.UploadPendingGpuAssets();   // before the first frame that uses them
 ```
 
 > Hand the registry to the renderer with `loop.GetRenderSystem().SetAssetRegistry(&registry)`
-> so shader and environment resolution can see it. `glTF`/`.glb` import is provided by the
-> `engine::addons::gltf::GltfImporter` AddOn.
+> so shader and environment resolution can see it. The only shipped mesh importer is
+> `engine::addons::gltf::GltfImporter` (`.gltf` / `.glb`); other formats need their own
+> `IAssetImporter`.
 
 ---
 
 ## 11. Materials (`engine::renderer` + material AddOns)
 
 Materials live in a `MaterialSystem`. The ergonomic path is the material AddOns
-(Unlit / Lit / PBR); the low-level path is `MaterialRuntimeBridge::RegisterMaterial`.
+(`renderer::unlit` / `renderer::lit` / `renderer::pbr`); the low-level path is
+`MaterialRuntimeBridge::RegisterMaterial`. In the editor and in projects, materials
+normally come from `.mat` files via `AssetPipeline::LoadMaterial`.
 
 ### Unlit
 
 ```cpp
 MaterialSystem ms;
-unlit::UnlitMaterialCreateInfo info{};
+renderer::unlit::UnlitMaterialCreateInfo info{};
 info.name = "UnlitTest";
 info.vertexShader   = vs;
 info.fragmentShader = fs;
 info.enableEmissiveMap = true;
 info.alphaTest = true;
 
-unlit::UnlitMaterial mat = unlit::UnlitMaterial::Create(ms, info);
+renderer::unlit::UnlitMaterial mat = renderer::unlit::UnlitMaterial::Create(ms, info);
 bool ok = mat.SetBaseColorFactor({0.8f, 0.7f, 0.6f, 1.f});
 ok &= mat.SetAlbedo(albedoTexture);
 MaterialHandle handle = mat.Handle();
 ```
 
-> The setters (`SetBaseColorFactor`, `SetAlbedo`, `SetEmissive`, …) return
-> `[[nodiscard]] bool`; check the result.
+> The setters (`SetBaseColorFactor`, `SetEmissiveFactor`, `SetOpacityFactor`,
+> `SetAlphaCutoff`, `SetAlbedo`, `SetEmissive`) return `[[nodiscard]] bool`; check the
+> result. `UnlitMaterial::Register(ms, info)` returns just the `MaterialHandle`.
 
 ### Lit
 
 ```cpp
-lit::LitMaterialCreateInfo info{};
+renderer::lit::LitMaterialCreateInfo info{};
 info.name = "LitTest";
 info.vertexShader = vs; info.fragmentShader = fs; info.shadowShader = shadowVs;
-info.specularStrength = 0.6f; info.roughnessFactor = 0.2f;
-lit::LitMaterial mat = lit::LitMaterial::Create(ms, info);
+info.specularStrength = 0.6f; info.roughnessFactor = 0.2f;   // defaults 0.25 / 0.65
+renderer::lit::LitMaterial mat = renderer::lit::LitMaterial::Create(ms, info);
 ```
 
 ### PBR (master + cached instance permutations)
 
 ```cpp
-pbr::PbrMasterMaterial::Config config{};
+renderer::pbr::PbrMasterMaterial::Config config{};
 config.vs = vs; config.fs = fs; config.shadow = shadowVs;
+config.shadowFs = shadowPs;        // optional: alpha-tested shadows
 config.vertexLayout = layout;
 
-pbr::PbrMasterMaterial master = pbr::PbrMasterMaterial::Create(ms, config);
+renderer::pbr::PbrMasterMaterial master = renderer::pbr::PbrMasterMaterial::Create(ms, config);
 
 MaterialHandle inst = master.CreateInstance("Inst")
     .BaseColor(albedoTex)
@@ -688,10 +768,14 @@ MaterialHandle inst = master.CreateInstance("Inst")
     .Build();
 ```
 
+The builder also offers `Specular`, `Occlusion`, `Opacity`, `DoubleSided`, `AlphaTest`,
+and texture/value overloads for the channels. `Build()` derives the permutation flags.
+
 Material descriptors carry feature flags (`MaterialFeatureFlags::PbrMetalRough`,
-`BaseColorMap`, `NormalMap`, `EmissiveMap`, `IblMap`, `AlphaTest`, `Unlit`, …) and a
-render policy (cull mode, double-sided). `doubleSided = true` overrides the cull mode to
-`None`.
+`BaseColorMap`, `NormalMap`, `MetallicMap`, `RoughnessMap`, `OcclusionMap`, `OrmMap`,
+`EmissiveMap`, `OpacityMap`, `IblMap`, `AlphaTest`, `DoubleSided`, `Unlit`,
+`MaterialGraph`, …) and a render policy (cull mode, double-sided).
+`renderPolicy.cull.doubleSided = true` overrides the cull mode to `None`.
 
 ### Low-level registration
 
@@ -709,8 +793,10 @@ MaterialHandle h = MaterialRuntimeBridge::RegisterMaterial(ms, std::move(desc), 
 ## 12. Post-Processing, Offscreen Rendering, and Environment
 
 KROM has **no** generic "create post-process pass" API. Post effects are either stages
-of the standard forward frame (bloom, tonemap) or dedicated AddOns (GTAO, outline),
-toggled per view.
+of the standard forward frame (bloom, auto exposure, tonemap, post-AA) or dedicated
+AddOns (GTAO, contact shadows, SSR, outline), toggled per view. Per-scene post-process
+values (exposure, color grading, bloom) come from the post-process volume components
+(`RegisterPostProcessComponents`), which the hosts blend each frame.
 
 ### Bloom / Tonemap
 
@@ -726,28 +812,33 @@ Built into the standard forward recipe.
 loop.GetRenderSystem().SetDefaultTonemapMaterial(tonemapMat, materials);
 ```
 
-  (A fullscreen passthrough shader: no vertex buffer, no depth test. If you instead set
-  an `onTonemap` frame callback, that takes precedence.)
+  (A fullscreen passthrough shader: no vertex buffer, no depth test.) Operator and
+  exposure come from `ForwardFeatureConfig::tonemapSettings`. Auto exposure and post-AA
+  (FXAA / SMAA) only run with this built-in tonemap pass. If you instead register your
+  own callback under `StandardFrameExecutors::Tonemap` in the `FramePipelineCallbacks`,
+  that takes precedence.
 
 ### GTAO ambient occlusion
 
 ```cpp
-std::shared_ptr<gtao::GtaoGpuResources> gtaoResources;
+std::shared_ptr<renderer::addons::gtao::GtaoGpuResources> gtaoResources;
 rs.RegisterFeature(renderer::addons::gtao::CreateGtaoFeature(&gtaoResources));
 // gtaoResources lets you tweak GTAO settings at runtime
 ```
 
-Gated per view by `RenderView::enableAmbientOcclusion`.
+Gated per view by `RenderView::enableAmbientOcclusion`. Contact shadows and SSR follow
+the same pattern (`CreateContactShadowFeature(&res)`, `CreateSsrFeature(&res)`).
 
 ### Outline (editor selection)
 
 ```cpp
 rs.RegisterFeature(renderer::addons::outline::CreateOutlineFeature(
-    /* getSelected      */ [&]{ return selectedEntity; },
-    /* shouldOutline    */ [&](EntityID e){ return IsSelectable(e); }));
+    /* getSelected         */ [&]{ return selectedEntity; },
+    /* shouldOutlineEntity */ [&](EntityID e){ return IsSelectable(e); }));
 ```
 
-Renders nothing when no entity is selected. HLSL backends only (disabled on OpenGL).
+Renders nothing when no entity is selected. Gated per view by
+`RenderView::enableSelectionOutline`.
 
 ### Offscreen rendering (render-to-texture)
 
@@ -782,7 +873,7 @@ loop.Tick(world, materials, mainView, timing, callbacks, requests);
 Image-based lighting is managed by the render system, not a per-frame view field.
 
 ```cpp
-EnvironmentHandle env = rs.CreateEnvironment(envDesc);
+EnvironmentHandle env = rs.CreateEnvironment(envDesc);   // EnvironmentDesc: mode, intensity, enableIBL, ...
 rs.SetActiveEnvironment(env);
 // ...
 rs.DestroyEnvironment(env);
@@ -794,7 +885,8 @@ Materials opt into IBL through their feature flags (e.g. PBR `.IBL(true)`, §11)
 
 ## 13. Minimal Initialization Example
 
-This mirrors the engine's own end-to-end path (see `tests/test_renderer.cpp`).
+This follows the engine's own end-to-end test (`TestPlatformRenderLoop` in
+`tests/test_renderer.cpp`, which uses the `Null` backend).
 
 ```cpp
 using namespace engine;
@@ -813,12 +905,15 @@ rs.RegisterFeature(addons::mesh_renderer::CreateMeshRendererFeature());
 rs.RegisterFeature(addons::lighting::CreateLightingFeature());
 rs.RegisterFeature(renderer::addons::forward::CreateForwardFeature());
 
-// 3. Window + device, then initialize.
+// 3. Platform, window + device, then initialize.
+platform::win32::Win32Platform platform;
+if (!platform.Initialize())
+    return;
+
 platform::WindowDesc desc{};
 desc.width = 1280u; desc.height = 720u; desc.title = "KROM";
 
-// `platform` is a concrete platform::IPlatform (e.g. Win32Platform) that was
-// initialized beforehand; `bus` is an optional events::EventBus.
+events::EventBus bus;                       // optional
 renderer::IDevice::DeviceDesc deviceDesc{};
 deviceDesc.enableDebugLayer = true;
 if (!loop.Initialize(renderer::DeviceFactory::BackendType::DirectX11, platform, desc, &bus, deviceDesc))
@@ -827,7 +922,9 @@ if (!loop.Initialize(renderer::DeviceFactory::BackendType::DirectX11, platform, 
 // 4. World + material.
 ecs::World world(registry);
 renderer::MaterialSystem materials;
-// ... register/create a material, obtain MaterialHandle `mat` ...
+// ... register/create a material, obtain MaterialHandle `mat` (§11)
+// ... load a mesh, obtain MeshHandle `meshHandle` (§10.1)
+// ... and for tonemapping: rs.SetDefaultTonemapMaterial(tonemapMat, materials) (§12)
 
 // 5. A renderable entity.
 EntityID e = world.CreateEntity();
@@ -843,6 +940,7 @@ renderer::RenderView view{};
 view.view           = Mat4::LookAtRH({0,0,-5}, {0,0,0}, Vec3::Up());
 view.projection     = Mat4::PerspectiveFovRH(60.f * math::DEG_TO_RAD, 16.f/9.f, 0.1f, 100.f);
 view.cameraPosition = {0,0,-5};
+view.cameraForward  = {0,0,1};
 
 platform::StdTiming timing;
 while (!loop.ShouldExit())
@@ -852,6 +950,7 @@ while (!loop.ShouldExit())
 }
 
 loop.Shutdown();
+platform.Shutdown();
 ```
 
 ---
@@ -875,3 +974,495 @@ For the active view, either:
 
 And — required for anything to appear — the matching **component metas** and **render
 features** must be registered before `Initialize` (§5, §6).
+
+---
+
+## 15. Scripts (`engine::script`, script AddOn)
+
+Scripts are C++ classes derived from `ComponentScript`. All callbacks are optional.
+
+```cpp
+class ComponentScript
+{
+public:
+    virtual void OnStart  (IScriptContext&) {}
+    virtual void OnUpdate (IScriptContext&) {}
+    virtual void OnDestroy(IScriptContext&) {}
+
+    // Once per fixed physics step (default 1/60 s), after all OnUpdate calls of
+    // the frame and before the step: 0..n times per frame depending on the frame
+    // rate. ctx.DeltaTime() is the fixed step. Only for started scripts; stops at
+    // time scale 0.
+    virtual void OnFixedUpdate(IScriptContext&) {}
+
+    // Trigger volumes (OBBComponent::isTrigger): called on both sides;
+    // 'other' is the hierarchy root of the other side.
+    virtual void OnTriggerEnter(IScriptContext&, EntityID other) {}
+    virtual void OnTriggerExit (IScriptContext&, EntityID other) {}
+
+    // Physics contacts (physics AddOn): called on both bodies, delivered in the
+    // frame after the physics step, during the script phase.
+    virtual void OnCollisionEnter(IScriptContext&, EntityID other) {}
+    virtual void OnCollisionExit (IScriptContext&, EntityID other) {}
+
+    // Events from other scripts (ctx.SendEvent / ctx.BroadcastEvent).
+    virtual void OnEvent(IScriptContext&, const ScriptEvent& event) {}
+
+    // Once per frame after all OnUpdate calls, the physics (including the
+    // interpolated pose) and animation, before the TransformSystem. The place
+    // for cameras and anything that follows a physics-driven or animated
+    // object: GetWorldPosition/GetRotation return its pose of this frame.
+    // ctx.DeltaTime() as in OnUpdate. Only for started scripts.
+    virtual void OnLateUpdate(IScriptContext&) {}
+};
+```
+
+### `IScriptContext` — the gameplay API
+
+Every entity parameter is optional; `NULL_ENTITY` (the default) means the script's own
+entity. Without runtime services (e.g. in tests or `OnDestroy`) all helpers return neutral
+values.
+
+| Area | Functions |
+| --- | --- |
+| Frame | `DeltaTime()` (scaled frame delta; the fixed step inside `OnFixedUpdate`), `IsFixedStep()`, `GetEntity()` |
+| Time | `Time()`, `UnscaledTime()`, `UnscaledDeltaTime()`, `FixedDeltaTime()`, `FrameCount()`, `GetTimeScale()`, `SetTimeScale(scale)` — 0 pauses (OnUpdate keeps running with delta 0, physics and `OnFixedUpdate` stop), 0.5 is slow motion; clamped to [0, 100], applies from the next frame; `Get/SetPhysicsInterpolation(enabled)` (see §16) |
+| Components | `Get<T>(e)`, `Has<T>(e)`, `Add<T>(e, args...)`, `FindEntity(name)`, `GetRoot(e)` |
+| Transform (local space, marks dirty) | `Get/SetPosition`, `Translate(delta, Space)`, `Get/SetRotation`, `SetRotationEulerDeg`, `RotateEulerDeg(..., Space)`, `Get/SetScale`, `Forward/Right/Up` (forward = −Z), `GetWorldPosition` |
+| Input | `KeyDown/KeyHit/KeyReleased`, `MouseButtonDown/MouseButtonHit`, `MouseDelta`, `MouseScroll`, `Axis(negative, positive)` |
+| Queries | `Raycast(origin, dir, maxDist, outHit, ignoreSelf)`, `OverlapSphere`, `OverlapBox` — box colliders and mesh bounds (axis-aligned approximation); results are hierarchy roots |
+| Physics query | `PhysicsRaycast(origin, dir, maxDist, outHit, ignoreSelf)` — exact collider shapes via the physics AddOn (rotated boxes, spheres, capsules, compound bodies, characters); hits only objects with collision; `outHit.entity` is the body entity |
+| World changes | `InstantiatePrefab(path, pos, rot, scale)`, `Destroy(e)`, `LoadScene(path or index)`, `LoadSceneAdditive(path)` — destroy and scene loads are deferred until all scripts ran |
+| Physics | `AddForce(force, e)`, `AddImpulse(impulse, e)`, `SetVelocity(velocity, e)`, `GetVelocity(e)` — see *Forces and the frame rate* below |
+| Character | `SetMoveVelocity(velocity, e)`, `Jump(speed, e)`, `IsGrounded(e)` (see §16) |
+| Audio | `PlayAudio(e)`, `StopAudio(e)`, `IsAudioPlaying(e)`, `PlayOneShot(path, volume)`, `PlayOneShotAt(path, pos, volume)` (see §18) |
+| Events | `SendEvent(target, name, value, vector, text)`, `BroadcastEvent(name, value, vector, text)` |
+
+### Forces and the frame rate
+
+Physics runs in fixed steps of 1/60 s; frames and steps do not line up (at 144 FPS most
+frames have no step, at 30 FPS each frame has two). For that reason:
+
+- **Continuous forces** (thrust, wind, buoyancy) belong in `OnFixedUpdate`. There
+  `AddForce` acts over exactly that step.
+- Outside `OnFixedUpdate` (`OnUpdate`, callbacks) `AddForce` is applied as the impulse
+  `force * DeltaTime()`. The total impulse per second is then the same at every frame rate.
+- One-off pushes (jump, explosion) are impulses: `AddImpulse`, anywhere.
+
+```cpp
+void OnFixedUpdate(engine::script::IScriptContext& ctx) override
+{
+    if (ctx.KeyDown(Krom::Key::Space))
+        ctx.AddForce({0.f, thrust, 0.f});   // N, over this 1/60 s step
+}
+```
+
+`OnFixedUpdate` sees the true physics pose; `OnUpdate` sees the pose interpolated for
+display (see §16, *Interpolation*).
+
+### Events between scripts
+
+Scripts talk to each other without knowing each other's classes:
+
+```cpp
+// Button: an Entity field 'door' is assigned in the inspector.
+ctx.SendEvent(door, "open", /*value*/ 2.f);   // only the door's scripts
+ctx.BroadcastEvent("alarm");                   // every script in the scene
+
+// Door:
+void OnEvent(engine::script::IScriptContext& ctx, const engine::script::ScriptEvent& e) override
+{
+    if (e.name == "open")
+        openSpeed = e.value;
+}
+```
+
+`ScriptEvent` carries `name`, `sender`, `target` (`NULL_ENTITY` for broadcasts) and the
+optional payload `value`, `vector`, `text`. Events are delivered in the same frame after
+all `OnUpdate` calls; events raised while handling an event arrive in the next frame, so
+event chains cannot loop forever within a frame.
+
+```cpp
+class Jumper final : public engine::script::ComponentScript
+{
+public:
+    float jumpImpulse = 5.f;
+
+    void OnUpdate(engine::script::IScriptContext& ctx) override
+    {
+        if (ctx.KeyHit(Krom::Key::Space))
+            ctx.AddImpulse({0.f, jumpImpulse, 0.f});
+    }
+
+    void OnCollisionEnter(engine::script::IScriptContext& ctx, engine::EntityID other) override
+    {
+        if (ctx.GetVelocity().Length() > 8.f)
+            ctx.Destroy();
+    }
+};
+```
+
+### Registration
+
+The editor reads the script headers (`.hpp` / `.h`) under `Assets/Scripts` as text:
+
+- A class at global scope that derives directly from `engine::script::ComponentScript`
+  is a script.
+- Each public variable of type `float`, `int`, `bool`, `engine::math::Vec3`,
+  `std::string` or `engine::EntityID` is a field: it is shown in the inspector and
+  saved with the scene. Private and protected variables are not fields.
+- `KROM_HIDE float cached = 0.f;` keeps a public variable from becoming a field.
+- `KROM_PREFAB std::string effect;` makes a string a prefab reference.
+
+This is a text scan, not a compiler: declare one variable per statement
+(`float a, b;` is skipped), and use the types by name rather than through an alias.
+Classes inside a namespace and classes that derive from a script base class of your
+own are not found automatically.
+
+The older marker comments still work and cover those cases. A class that has them
+gets exactly the fields they list:
+
+```cpp
+// KROM_SCRIPT(Jumper)
+// KROM_FIELD(Jumper, jumpImpulse, Float)
+```
+
+From this the editor generates `generated/ScriptBindings.cpp`, which defines
+`KromRegisterGameScripts`. By hand:
+
+```cpp
+script::ScriptRegistry registry;
+registry.Register<Jumper>("Jumper");
+registry.RegisterField<Jumper>("Jumper", "jumpImpulse",
+                               script::ScriptFieldType::Float, &Jumper::jumpImpulse);
+```
+
+Field types: `Float`, `Int`, `Bool`, `Vec3`, `String`, `Prefab`, `Entity`. Registered fields
+appear in the editor inspector and are stored in scenes and prefabs.
+
+### `ScriptServices`
+
+What the runtime hands to `ScriptList::Update` / `ScriptList::FixedUpdate` each frame;
+every member is optional: `world`, `input`, `instantiatePrefab`, `pendingDestroy`,
+`sceneQueries`, `pendingSceneLoad`, `physics` (`IPhysicsService*`), `audio`,
+`pendingEvents`, `clock` (`ScriptClock*`: scaled/unscaled delta and time, fixed delta,
+frame count, time scale, physics interpolation).
+
+From `krom.h` the same settings are reachable outside scripts: `SetTimeScale(scale)` /
+`GetTimeScale()` and `SetPhysicsInterpolation(enabled)` / `GetPhysicsInterpolation()`.
+These free functions exist only in the runtime. Project scripts are also compiled into the
+editor (for the inspector), which does not link the `krom.h` implementation — so scripts
+must use the context (`ctx.SetTimeScale`, `ctx.SetPhysicsInterpolation`), never `Krom::`
+functions, or the editor fails to link.
+
+---
+
+## 16. Physics (`engine` / `engine::physics`, physics AddOn)
+
+Requires `KROM_WITH_PHYSICS=ON` (default). Jolt Physics is fetched by CMake on the first
+configure. Components and serialization (`engine_physics_data`) are always available;
+only the simulation (`engine_physics`) depends on Jolt.
+
+### Components (`addons/physics/PhysicsComponents.hpp`)
+
+```cpp
+enum class RigidBodyType : uint8_t { Static, Dynamic, Kinematic };
+
+struct RigidBodyComponent
+{
+    RigidBodyType type = RigidBodyType::Dynamic;
+    bool  enabled        = true;    // false: body and its colliders are ignored
+    float mass           = 1.f;     // kg, Dynamic only
+    float friction       = 0.5f;
+    float restitution    = 0.f;
+    float linearDamping  = 0.05f;
+    float angularDamping = 0.05f;
+    float gravityScale   = 1.f;
+    bool  lockRotationX = false, lockRotationY = false, lockRotationZ = false;
+};
+
+void RegisterPhysicsComponents(ecs::ComponentMetaRegistry&);
+```
+
+Collision shapes are the core `ColliderComponent` (`ecs/Components.hpp`): any number of
+boxes, spheres and capsules on one entity, all in entity-local space.
+
+```cpp
+enum class ColliderShapeType : uint8_t { Box, Sphere, Capsule };
+enum class ColliderAxis : uint8_t { X, Y, Z };
+
+struct ColliderShape
+{
+    ColliderShapeType type = ColliderShapeType::Box;
+    Vec3         centerOffset;
+    Quat         orientation = Quat::Identity();
+    Vec3         halfExtents{0.5f, 0.5f, 0.5f};  // Box
+    float        radius = 0.5f;                  // Sphere, Capsule (largest scale axis)
+    float        height = 2.f;                   // Capsule: total height including both caps
+    ColliderAxis axis   = ColliderAxis::Y;        // Capsule
+};
+
+struct ColliderComponent
+{
+    std::vector<ColliderShape> shapes;
+    bool showInEditor = true;
+};
+```
+
+Trigger zones stay `OBBComponent` with `isTrigger = true`. A solid `OBBComponent`
+(`isTrigger = false`) still collides as a single box. Scenes and prefabs that stored one,
+or the former `SphereColliderComponent` / `CapsuleColliderComponent`, load as a
+`ColliderComponent`.
+
+**Body rule.** The topmost `RigidBodyComponent` of a hierarchy owns every collider shape on
+its entity and on its children; together they form one compound body, and only the
+rigid-body entity's transform is written by physics. Colliders without a rigid body in
+their hierarchy are static obstacles. A rigid body nested below another one is ignored
+(with a warning).
+
+### `physics::PhysicsWorld` (`addons/physics/PhysicsWorld.hpp`)
+
+```cpp
+struct PhysicsSettings
+{
+    math::Vec3 gravity{0.f, -9.81f, 0.f};
+    float      fixedTimeStep = 1.f / 60.f;
+    uint32_t   maxSubSteps   = 4u;
+    uint32_t   maxBodies     = 16384u;
+    uint32_t   workerThreads = 0u;     // 0 = automatic (max. 4)
+};
+
+struct CollisionEvent { EntityID a; EntityID b; bool enter; };
+
+class PhysicsWorld
+{
+public:
+    bool Initialize(const PhysicsSettings& settings = {});
+    void Shutdown();
+
+    void     Update(ecs::World& world, float dt);   // Sync + Step + WriteBack
+    void     Sync(ecs::World& world);
+    uint32_t Step(float dt);                         // own accumulator; returns executed fixed steps
+    void     StepFixed(uint32_t remainingInFrame = 1u); // exactly one fixed step
+    void     WriteBack(ecs::World& world, float alpha = 1.f); // alpha < 1: interpolated pose
+    float    FixedTimeStep() const noexcept;
+    uint32_t MaxSubSteps() const noexcept;
+    void     Reset();                                // drop all bodies (scene change)
+
+    bool AddForce(EntityID entity, const math::Vec3& force);
+    bool AddImpulse(EntityID entity, const math::Vec3& impulse);
+    bool SetLinearVelocity(EntityID entity, const math::Vec3& velocity);
+    bool GetLinearVelocity(EntityID entity, math::Vec3& outVelocity) const;
+    bool GetBodyPose(EntityID entity, math::Vec3& outPosition, math::Quat& outRotation) const;
+
+    // Exact ray cast against all bodies; ignoreEntity (or one of its collider
+    // children) hides that body. Uses the state of the last Sync.
+    bool Raycast(const math::Vec3& origin, const math::Vec3& direction, float maxDistance,
+                 collision::RaycastHit& outHit, EntityID ignoreEntity = NULL_ENTITY) const;
+
+    std::vector<CollisionEvent> TakeCollisionEvents();
+    size_t BodyCount() const noexcept;
+    bool   HasBody(EntityID entity) const noexcept;
+};
+```
+
+- Commands accept the rigid-body entity or one of its collider children and act on
+  dynamic bodies only (`false` for static/kinematic bodies). If the body does not exist yet
+  (spawned this frame), the command is queued and applied after the next `Sync`.
+- A transform set from outside (script, editor) teleports a dynamic body; kinematic bodies
+  move towards their transform; static bodies follow it directly.
+- Collision events: one enter and one exit per body pair, also for compound bodies.
+  Removing a body produces exit events; `Reset()` drops everything silently.
+
+### Fixed steps and interpolation
+
+The runtime clocks physics itself (`core/FixedTimestep.hpp`) so that it can call
+`OnFixedUpdate` between steps:
+
+```text
+Sync
+for each due fixed step:  WriteBack (true pose) → OnFixedUpdate → Sync → StepFixed
+WriteBack(alpha)
+```
+
+`StepFixed(remainingInFrame)` spreads kinematic targets over the remaining steps of
+the frame. With interpolation on (default, `SetPhysicsInterpolation`), the final
+`WriteBack` blends between the pose before and after the last step using
+`alpha = accumulator / fixedTimeStep`. Bodies and characters then move every frame even
+on monitors above 60 Hz, at the cost of up to one step (16.7 ms) of display delay.
+Setting only the rotation (or only the position) of an interpolated dynamic body from a
+script keeps the other part at the true physics pose. Teleports are not interpolated.
+`Update(world, dt)` keeps the old behaviour (no interpolation, no callbacks).
+
+### Moving script-controlled bodies
+
+Move a dynamic body with `SetVelocity` / `AddForce`, not with `SetPosition` /
+`Translate`. Setting the position every frame teleports the body into obstacles; the
+solver pushes it back out, which shows up as jitter and drift. For a character or a flying
+camera use a dynamic body with `gravityScale = 0` (if it should fly) and all rotation axes
+locked.
+
+### Character controller
+
+For player characters and NPCs use a `CharacterControllerComponent` instead of a rigid
+body. It wraps Jolt's `CharacterVirtual`: the character walks over ground, slopes and
+steps, sticks to the floor when walking downhill, and pushes dynamic objects away, but it
+never rolls or tips over.
+
+```cpp
+struct CharacterControllerComponent
+{
+    bool  enabled      = true;
+    float radius       = 0.3f;
+    float height       = 1.8f;    // total height including both caps
+    float maxSlopeDeg  = 50.f;    // steeper surfaces do not count as ground
+    float stepHeight   = 0.4f;    // steps up to this height are climbed
+    float mass         = 70.f;    // how strongly dynamic objects are pushed
+    float gravityScale = 1.f;
+    bool  showInEditor = true;
+};
+```
+
+- The shape is an upright capsule; the entity origin is at the feet.
+- Physics writes only the **position** back. Rotation (facing) stays with the script.
+- Colliders in the hierarchy of a character are ignored.
+- An internal kinematic body makes the character visible to other bodies and to
+  collision events.
+
+```cpp
+void OnUpdate(engine::script::IScriptContext& ctx) override
+{
+    const engine::math::Vec3 input{ ctx.Axis(Krom::Key::A, Krom::Key::D), 0.f,
+                                    -ctx.Axis(Krom::Key::S, Krom::Key::W) };
+    ctx.SetMoveVelocity(ctx.GetRotation().Rotate(input) * 4.f);   // m/s, Y ignored
+    if (ctx.KeyHit(Krom::Key::Space) && ctx.IsGrounded())
+        ctx.Jump(5.f);
+}
+```
+
+`PhysicsWorld` counterparts: `SetCharacterMove`, `CharacterJump`, `IsCharacterGrounded`,
+`HasCharacter`, `CharacterCount`; `GetLinearVelocity` also works for characters. The move
+velocity stays active until it is set again; a jump requested while airborne is dropped.
+
+### Serialization
+
+```cpp
+physics::RegisterPhysicsSerializationHandlers(serializer);
+physics::RegisterPhysicsDeserializationHandlers(deserializer);
+```
+
+`Write…Fields` / `Read…Fields` in `PhysicsSerialization.hpp` expose the same field format
+for other containers; prefabs use them.
+
+---
+
+## 17. Scenes and Prefabs
+
+### Scene serialization (`engine::serialization`)
+
+```cpp
+serialization::SceneSerializer serializer(world);
+serializer.RegisterDefaultHandlers();                       // core components
+addons::camera::RegisterCameraSerializationHandlers(serializer);
+addons::lighting::RegisterLightingSerializationHandlers(serializer);
+addons::mesh_renderer::RegisterMeshRendererSerializationHandlers(serializer);
+script::RegisterScriptSerializationHandlers(serializer);
+physics::RegisterPhysicsSerializationHandlers(serializer);
+const std::string json = serializer.SerializeToJson("Level");
+
+serialization::SceneDeserializer deserializer(world);
+deserializer.RegisterDefaultHandlers();
+// ... matching Register<AddOn>DeserializationHandlers(deserializer) calls ...
+const serialization::DeserializeResult result = deserializer.DeserializeFromJson(json);
+```
+
+Each AddOn registers handlers for its own components; component types without a
+registered handler are skipped. The component meta of every type in the file must be
+registered in the world's `ComponentMetaRegistry`.
+
+### Prefabs (`engine::addons::prefab`)
+
+```cpp
+PrefabAsset BuildPrefabFromWorldEntity(const ecs::World& world, EntityID root,
+                                       const std::string& name = {},
+                                       const assets::AssetRegistry* registry = nullptr,
+                                       const script::ScriptRegistry* scriptRegistry = nullptr);
+
+PrefabInstance InstantiatePrefab(ecs::World& world, const PrefabAsset& prefab,
+                                 const PrefabInstantiateOptions& options = {});
+
+std::string SerializePrefabToJson(const PrefabAsset& prefab);
+bool DeserializePrefabFromJson(const std::string& json, assets::AssetRegistry& registry,
+                               PrefabAsset& outPrefab, std::string* outError = nullptr);
+```
+
+A prefab stores per entity: transform, mesh and material references, bounds, box
+collision, skeleton/animation, scripts with field values, physics components (rigid
+body, sphere, capsule, character controller) and audio components.
+`PrefabInstance::entities[i]` corresponds to `PrefabAsset::records[i]`.
+
+---
+
+## 18. Audio (`engine` / `engine::audio`, audio AddOn)
+
+Requires `KROM_WITH_AUDIO=ON` (default). [miniaudio](https://github.com/mackron/miniaudio)
+(single header, public domain / MIT-0) is fetched by CMake on the first configure. Like
+physics, the AddOn is split: `engine_audio_data` (components, serialization) is always
+available, `engine_audio` (playback) contains miniaudio privately.
+
+### Components (`addons/audio/AudioComponents.hpp`)
+
+```cpp
+struct AudioSourceComponent
+{
+    std::string clipPath;            // relative to the project's asset root
+    float volume      = 1.f;
+    float pitch       = 1.f;
+    bool  loop        = false;
+    bool  playOnStart = true;
+    bool  spatial     = true;        // false: 2D (music, UI)
+    float minDistance = 1.f;         // full volume up to this distance
+    float maxDistance = 50.f;        // no further attenuation beyond
+};
+
+struct AudioListenerComponent { float volume = 1.f; };   // usually on the camera
+
+void RegisterAudioComponents(ecs::ComponentMetaRegistry&);
+```
+
+Supported formats: WAV, MP3, OGG (Vorbis), FLAC. Without a listener the scene is heard
+from the world origin.
+
+### `audio::AudioSystem` (`addons/audio/AudioSystem.hpp`)
+
+```cpp
+struct AudioSettings { bool noDevice = false; float masterVolume = 1.f; };
+
+class AudioSystem
+{
+public:
+    bool Initialize(const AudioSettings& settings = {});
+    void Shutdown();
+    void SetAssetRoot(const std::filesystem::path& assetRoot);
+    void Update(ecs::World& world);       // after the TransformSystem
+    void StopAll();                       // scene change
+
+    bool Play(EntityID entity);           // restart the entity's source
+    bool Stop(EntityID entity);
+    bool IsPlaying(EntityID entity) const;
+    bool PlayOneShot(std::string_view clipPath, float volume = 1.f);
+    bool PlayOneShotAt(std::string_view clipPath, const math::Vec3& position, float volume = 1.f);
+    void SetMasterVolume(float volume);
+};
+```
+
+- `Update` loads sources lazily, applies volume/pitch/loop/distances, follows the entity's
+  world position, starts `playOnStart` sources once, and frees one-shots that finished.
+- A file that fails to load is reported once and not retried until `clipPath` changes.
+- If no audio device is available, `Initialize` fails with a warning and the game runs
+  without sound. `noDevice = true` runs the system without output (tests, servers).
+
+Scripts use `PlayAudio` / `StopAudio` / `IsAudioPlaying` / `PlayOneShot` /
+`PlayOneShotAt` through `script::IAudioService` (§15). In the editor, audio files appear
+in the asset browser and can be dragged onto an audio source; playback happens in the
+runtime started by *Play*.

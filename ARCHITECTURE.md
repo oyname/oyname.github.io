@@ -25,10 +25,11 @@ without rewriting the backend layer, rendering features can be added without col
 the runtime structure, and backend-specific execution remains isolated behind a clean
 interface.
 
-> All type names and signatures below are taken from the current headers. Namespaces:
-> runtime/renderer types are in `engine::renderer`, ECS in `engine::ecs`, scene helpers
-> in `engine`, the render graph in `engine::rendergraph`, and features in
-> `engine::addons::*` / `engine::renderer::addons::*`.
+> All type names and signatures below are taken from the current headers; listings are
+> shortened to the relevant members. Namespaces: runtime/renderer types are in
+> `engine::renderer`, ECS in `engine::ecs`, scene helpers in `engine`, the render graph
+> in `engine::rendergraph`, jobs in `engine::jobs`, and features in `engine::addons::*` /
+> `engine::renderer::addons::*`.
 
 ## Architecture Overview
 
@@ -36,6 +37,10 @@ The following diagram shows the internal structure of the engine from the runtim
 down to backend execution.
 
 ```text
+Engine host (krom.h runtime, editor, tool)
+  -> JobSystem (worker pool, lent to the renderer, asset pipeline and scripts)
+  -> ecs::World / Scene / MaterialSystem (passed into Tick / RenderFrame)
+  -> GameSimulation (scripts, physics, animation, audio, particles)
 PlatformRenderLoop
   -> RenderSystem
       -> RenderFrameOrchestrator
@@ -50,8 +55,7 @@ PlatformRenderLoop
       -> ShaderRuntime
       -> GpuResourceRuntime
       -> EnvironmentSystem
-      -> JobSystem
-      -> RenderSceneSnapshot
+      -> RenderSceneSnapshot (last frame)
           -> ECSExtractor
           -> RenderSceneStorage (RenderWorld = legacy facade)
       -> Backend Interfaces
@@ -59,8 +63,6 @@ PlatformRenderLoop
           -> ISwapchain
           -> ICommandList
           -> IFence
-
-ecs::World / Scene   (owned by the application, passed into Tick / RenderFrame)
 ```
 
 ---
@@ -123,7 +125,7 @@ public:
 
 This class owns the outer application flow:
 
-- platform hookup
+- platform hookup (the platform itself is initialized by the host)
 - window creation
 - event pumping
 - resize handling
@@ -146,6 +148,7 @@ The central renderer-facing runtime object is `RenderSystem`.
 class RenderSystem
 {
 public:
+    void SetJobSystem(jobs::JobSystem* jobSystem) noexcept;   // before Initialize
     bool Initialize(DeviceFactory::BackendType backend,
                     platform::IWindow& window,
                     const platform::WindowDesc& windowDesc = {},
@@ -163,6 +166,7 @@ public:
 
     bool RegisterFeature(std::unique_ptr<IEngineFeature> feature); // before Initialize only
     const RenderStats& GetStats() const noexcept;
+    const RenderSceneSnapshot& GetRenderSnapshot() const noexcept;
 };
 ```
 
@@ -176,15 +180,17 @@ Important owned systems include:
 - `ShaderRuntime`
 - `GpuResourceRuntime`
 - `EnvironmentSystem` (IBL)
-- `JobSystem`
 - `RenderPassRegistry`
 - `RenderFrameOrchestrator`
+- `GpuPassProfiler` (optional GPU pass timings)
 - the last `RenderSceneSnapshot`
 - backend objects such as `IDevice`, `ISwapchain`, graphics/compute/transfer
   `ICommandList`s and the frame `IFence`
 
-The ECS world and the `MaterialSystem` are **not** owned by `RenderSystem`; the
-application owns them and passes them in per frame.
+The `JobSystem` is **not** owned by `RenderSystem`: the host lends it through
+`SetJobSystem()` (see *Parallelism Model*); without one, the renderer runs its jobs on the
+calling thread. Likewise the ECS world and the `MaterialSystem` belong to the
+application, which passes them in per frame.
 
 That is a healthy split. `RenderSystem` owns renderer lifetime and major services, while
 frame assembly itself is handled by dedicated stage logic inside the orchestrator.
@@ -231,8 +237,9 @@ architecture.
 
 > The orchestrator context (`RenderFrameOrchestratorContext`) is what wires the stages
 > to the backend for the frame: device, swapchain, command lists, fence, gpu/shader
-> runtimes, feature registry, job system, output target, and begin/end/present flags
-> (the same context drives both the main frame and offscreen render requests).
+> runtimes, render pass and feature registries, job system, default tonemap material,
+> output target, GPU pass profiler, and begin/end/present flags (the same context drives
+> both the main frame and offscreen render requests).
 
 ---
 
@@ -289,6 +296,9 @@ public:
 
     void Update(jobs::JobSystem& js);
     void PropagateTransforms();
+    void SetLocalPosition(EntityID id, const math::Vec3& pos) noexcept;
+    void SetLocalRotation(EntityID id, const math::Quat& rot) noexcept;
+    void SetLocalScale(EntityID id, const math::Vec3& scale) noexcept;
     void DestroyEntity(EntityID id);
     EntityID FindByName(std::string_view name) const;
 };
@@ -299,7 +309,7 @@ public:
 Its responsibilities include:
 
 - entity naming
-- hierarchy management (`ParentComponent` / `ChildrenComponent`)
+- hierarchy management (`ParentComponent` / `ChildrenComponent`, root list)
 - transform propagation (it owns a `TransformSystem` and `BoundsSystem`)
 - scene-level creation and destruction helpers
 
@@ -418,9 +428,9 @@ stable frame data instead of live scene component state.
 There is **no** global `LightProxy` list on the render world. Per-feature frame data —
 lights included — is written into the frame's feature-data registry during extraction
 and read back by name/type. For example, the lighting AddOn extracts `LightComponent`s
-into its own `LightingFrameData`, retrieved through
-`GetFeatureData<…>()` / `GetOrCreateFeatureData<…>(name)`. This keeps optional rendering
-features (lighting, shadows, GTAO, …) decoupled from the core proxy structure.
+into its own `LightingFrameData` (`addons/lighting/LightingFrameData.hpp`), retrieved
+through `GetFeatureData<…>()` / `GetOrCreateFeatureData<…>(name)`. This keeps optional
+rendering features (lighting, shadows, GTAO, …) decoupled from the core proxy structure.
 
 ---
 
@@ -449,6 +459,9 @@ struct DrawItem
     uint32_t instanceDrawOffset = 0u;
     uint32_t instanceCount = 1u, firstInstance = 0u;
 
+    math::Vec3 boundsCenter{}, boundsExtents{};
+    bool       hasBounds = false;
+
     bool hasGpuData() const noexcept;
     bool operator<(const DrawItem& o) const noexcept; // by sortKey
 };
@@ -458,6 +471,7 @@ struct DrawList
     RenderPassID          passId = StandardRenderPasses::Opaque();
     std::vector<DrawItem> items;
     bool                  sorted = false;
+    void Add(DrawItem&& item);
     void Sort();
 };
 
@@ -482,6 +496,10 @@ Draw lists are created on demand per pass (opaque, shadow, transparent, UI, …)
 `GetOrCreateList(passId)`, which lets features contribute their own passes without
 modifying a hard-coded queue layout.
 
+Per-object data goes to the GPU as `PerObjectConstants` (world matrix, inverse transpose,
+entity id). On Vulkan the same data is sent as push constants
+(`VulkanPerObjectPushConstants`, 112 bytes).
+
 The engine first decides what should be rendered in each pass, and only later turns that
 prepared work into backend submission. This keeps frame preparation understandable and
 keeps execution logic separate from scene analysis.
@@ -497,7 +515,8 @@ orchestrator:
 - `FrameConstantStage` — builds frame-level constants (camera/view/lighting globals)
 - `FrameShaderStage` — collects and commits required shader variants
 - `FrameUploadStage` — collects and commits GPU uploads (geometry, constants)
-- `FrameGraphStage` — builds the executable render graph from prepared frame state
+- `FrameGraphStage` — builds the executable render graph from prepared frame state; the
+  compiled graph is cached per view and rebuilt only when its inputs change
 - `FrameExecutionStage` — submits the graph through the backend and presents
 
 (Material collection/commit and queue building happen within this sequence; see the
@@ -523,16 +542,18 @@ In `Register(FeatureRegistrationContext&)` a feature contributes renderer hooks:
 - frame constants contributors (`RegisterFrameConstantsContributor`)
 - render pipelines (`RegisterRenderPipeline`, optionally as default)
 - pass contributors (`RegisterPassContributor`)
+- frame parameter blocks (`RegisterFrameParameterBlock`, see below)
 
 Features do **not** register ECS components; component metas are registered separately
 in the `ecs::ComponentMetaRegistry` the world is built from.
 
 The `addons/forward` module demonstrates this with `ForwardFeature`, which registers the
 forward / Forward+ render pipeline. The shipped render features are mesh renderer,
-lighting, forward, shadow, GTAO, outline and editor. Other AddOns — camera-view building,
-debug draw, particles, animation, prefab, physics, audio, scripting, text — are not
-render features; they provide components, systems, services or helper functions around
-the core path.
+lighting, forward, shadow, GTAO, contact shadows, SSR, probes, surface cache (GI),
+outline and editor. Other AddOns — camera-view building, debug draw, particles,
+animation, prefab, physics, audio, scripting, text, post-process volumes — are not render
+features; they provide components, systems, services or helper functions around the core
+path (see *AddOn Map*).
 
 That gives the renderer room to grow while keeping the core architecture stable:
 
@@ -542,6 +563,234 @@ That gives the renderer room to grow while keeping the core architecture stable:
 
 This is a strong design choice because it keeps the engine modular even as rendering
 capabilities expand.
+
+### Add-on parameter blocks in the frame constants
+
+An AddOn that needs a few per-frame values in its shaders does not add named fields to
+`FrameConstants`. The core reserves a generic area at the end of the PerFrame buffer
+(`b0`): `featureParams`, `kFrameParameterSlotCount` (9) slots of 16 bytes, starting at
+offset 2320 (`packoffset(c145)`). The core only zeroes it each frame.
+
+- **Claim:** in `Register`, the feature calls
+  `FeatureRegistrationContext::RegisterFrameParameterBlock({name, firstSlot, slotCount})`.
+  The registry rejects a range outside the area or one that overlaps a block of another
+  feature; like other registration errors, this fails `InitializeAll` with a log line.
+- **Fill:** the feature's `IFrameConstantsContributor` writes its own trivially copyable
+  struct with `WriteFrameParameterBlock(fc, block, value)`, which refuses data larger
+  than the claimed slots.
+- **Bind:** nothing extra; the block travels in `b0`, so DX11 and Vulkan bind it
+  the same way as the rest of the frame constants.
+- **Shaders:** every PerFrame declaration that reaches the end of the buffer ends with
+  `float4 featureParams[9];`. Shaders that use a block name its fields with `#define`s on
+  `featureParams[firstSlot]`; the slot number in the AddOn and in its shaders must match.
+  Shaders that declare a shorter PerFrame block, including custom shaders, never see the
+  area and keep working.
+- **Slots in use:** 0 GTAO (`kGtaoFrameParameterBlock` in `addons/gtao/GtaoPass.hpp`:
+  radius, bias, intensity, enabled), 1 probes, 2 forward shading (BRDF options), 3–4
+  contact shadows, 5–6 shadow filter (PCSS light sizes), 7 SSR, 8 surface cache. All
+  slots are taken; a new block needs a larger area (and an update of every PerFrame
+  declaration).
+- **Limits:** 144 bytes in total. Larger data (for example per-probe arrays) belongs in a
+  buffer of its own. GTAO's debug bits `DBG_VIEW_GTAO`/`DBG_DISABLE_GTAO` are still core
+  `DebugFlags`; moving them needs a registration for debug views, not this mechanism.
+
+---
+
+## AddOn Map
+
+Every AddOn lives in `addons/<name>/` with its own `CMakeLists.txt` and static library.
+AddOns link against `engine_core` and the core layers; links between AddOns are kept to
+genuine dependencies.
+
+| AddOn | Library | Kind | Notes |
+| --- | --- | --- | --- |
+| `dx11`, `vulkan`, `null` | `engine_<name>` | backend | self-registering device backends |
+| `forward` | `engine_forward` | render feature | forward / Forward+ pipeline, sky, bloom, auto exposure, tonemap, post-AA |
+| `mesh_renderer` | `engine_mesh_renderer` | render feature | `MeshComponent`/`MaterialComponent`, extraction, mesh collision queries |
+| `lighting` | `engine_lighting` | render feature | `LightComponent` extraction |
+| `shadow` | `engine_shadow` | render feature | cached shadow maps / CSM |
+| `gtao` | `engine_gtao` | render feature | ambient occlusion (ambient term only) |
+| `contact_shadow` | `engine_contact_shadow` | render feature | screen-space contact shadows |
+| `ssr` | `engine_ssr` | render feature | screen-space reflections |
+| `probes` | `engine_probes` | render feature | local reflection probes |
+| `surface_cache` | `engine_surface_cache` | render feature | global illumination (surface cache, screen probes) |
+| `outline` | `engine_outline` | render feature | editor selection outline |
+| `unlit`, `lit`, `pbr` | `engine_<name>` | materials | material models and instance builders |
+| `camera` | `engine_camera` | library | `CameraComponent`, builds the `RenderView` |
+| `debug_draw` | `engine_debug_draw` | library | immediate debug lines |
+| `text` | `engine_text` | library | screen text |
+| `postprocess` | `engine_postprocess` | library | post-process volumes, blended per frame by the hosts |
+| `particles` | `engine_particles_data` + `engine_particles` | library | particle emitters and simulation |
+| `animation` | `engine_animation` | gameplay system | node/skeletal animation, skinning upload |
+| `script` | `engine_script` | gameplay system | C++ scripts, gameplay API, triggers |
+| `physics` | `engine_physics_data` + `engine_physics` | gameplay system | rigid bodies and colliders (Jolt), see below |
+| `audio` | `engine_audio_data` + `engine_audio` | gameplay system | audio sources/listener (miniaudio) |
+| `gameplay` | `engine_gameplay` | gameplay system | `GameSimulation`: the shared game loop of runtime and editor *Play* |
+| `prefab` | `engine_prefab` | data | prefab recipes; uses mesh_renderer, animation, script, physics data |
+| `gltf` | `engine_gltf` | importer | glTF import into the asset pipeline |
+| `editor` | `engine_editor` | render feature + tools | in-app ImGui editor |
+| `mcp` | `engine_mcp` | tools | MCP server: external AI clients control the editor |
+| `ai_agent` | `engine_ai_agent` | tools | HTTP client for the editor's AI assistant |
+
+---
+
+## Gameplay Systems
+
+Rendering features plug into the `FeatureRegistry`. Gameplay systems do not render
+anything, so they follow a simpler pattern modelled on `addons/animation`: the AddOn
+owns its components plus a system object. `GameSimulation` (`addons/gameplay`) calls
+these systems once per frame in a fixed order; the `krom.h` runtime and *Play* in the
+editor both use it, so a game behaves the same in both.
+
+### Frame order (`GameSimulation::RunFrame`)
+
+```text
+BeginFrame:  delta = frame delta * time scale (Time, FrameCount for scripts)
+host hook:   beforeScripts (runtime: tick callback, user systems)
+scripts:     ScriptList::Update  (OnStart / OnUpdate)
+             script events       (OnEvent; events raised here arrive next frame)
+             ScriptTriggerSystem (OnTriggerEnter / OnTriggerExit)
+             collision events of the previous physics step (OnCollisionEnter / OnCollisionExit)
+deferred:    Destroy() requests, LoadScene() request
+fixed:       PhysicsWorld::Sync
+             per due fixed step (FixedTimestep, 1/60 s, at most 4 per frame):
+               WriteBack (true pose) → ScriptList::FixedUpdate (OnFixedUpdate) → Sync → StepFixed
+             PhysicsWorld::WriteBack(alpha)  (interpolated pose for display)
+deferred:    Destroy() / LoadScene() from OnFixedUpdate
+animation:   AnimationSystem (optional), skinning upload
+late:        OnLateUpdate (e.g. cameras follow the pose of this frame)
+host hook:   beforeTransforms (local bounds, editor sync)
+             TransformSystem, BoundsSystem
+UpdateLate:  audio (listener, sources at the current pose), particles
+render (extraction → frame graph → backend), outside GameSimulation
+```
+
+Scripts run first so that their transform changes and physics commands are visible to
+the physics step of the same frame. Structural changes requested by scripts (destroying
+entities, switching scenes) are deferred until all scripts have run. Physics writes its
+results into `TransformComponent` before the `TransformSystem` propagates world
+transforms, so rendering always sees the simulated pose of the current frame — with
+interpolation (default) blended between the last two fixed steps.
+
+All gameplay time is scaled by the time scale (`SetTimeScale`, `ctx.SetTimeScale`): at 0
+`OnUpdate` keeps running with a delta of 0 (so a pause menu can react), while fixed
+steps, physics and animation stand still.
+
+### Scripts (`addons/script`)
+
+Scripts are C++ classes derived from `script::ComponentScript`. A `ScriptList`
+component holds the script instances of an entity. Every callback receives an
+`IScriptContext`, which is the gameplay API: component access, transform helpers,
+input, raycasts/overlaps, prefab instantiation, deferred destroy, scene loading, and
+physics commands. Runtime services reach the context through `ScriptServices`; every
+service is optional, and without it the helpers return neutral values. This keeps
+scripts testable without a running engine.
+
+Project scripts are discovered by the editor from their declarations (a class deriving
+from `ComponentScript`, its public variables as fields; `KROM_HIDE` hides a variable,
+`KROM_PREFAB` marks a prefab field) and registered via the generated
+`KromRegisterGameScripts()` function. The editor loads them as a script module for
+*Play*; the runtime links them.
+
+### Physics (`addons/physics`)
+
+The physics AddOn wraps [Jolt Physics](https://github.com/jrouwe/JoltPhysics) and keeps
+it out of every public header. It is split into two libraries:
+
+- `engine_physics_data` — components and serialization, no Jolt. The editor, prefabs and
+  the scene loader only need this part.
+- `engine_physics` — `PhysicsWorld`, the simulation. Jolt is linked `PRIVATE`.
+
+Jolt is fetched by CMake (`FetchContent`) on the first configure. With
+`KROM_WITH_PHYSICS=OFF` the simulation is not built; scenes and prefabs that contain
+physics components still load.
+
+Body model:
+
+- A `RigidBodyComponent` turns an entity **and its hierarchy** into one body. All
+  colliders on that entity and on its children (without their own rigid body) are merged
+  into a single compound shape; only the rigid-body entity's transform is driven by
+  physics.
+- Colliders without a rigid body anywhere in their hierarchy become static obstacles.
+- Colliders are the core `ColliderComponent`: a list of any number of shapes (box,
+  sphere, capsule), each with its own offset and orientation. Triggers stay an
+  `OBBComponent` with `isTrigger = true`. Older scenes with single box/sphere/capsule
+  colliders are converted when the scene is loaded.
+- Body types: static, dynamic, kinematic. Kinematic bodies follow their transform;
+  dynamic bodies are teleported when a script or the editor sets their transform.
+
+`PhysicsWorld::Sync` mirrors the ECS into Jolt (create/remove/rebuild bodies, kinematic
+targets, teleports), `Step` advances in fixed steps (default 1/60 s, at most 4 per frame),
+and `WriteBack` writes dynamic bodies back. Contacts are collected through Jolt's
+contact listener and reduced to one enter/exit event per body pair; contacts of sleeping
+bodies are kept, so resting objects do not produce spurious exit events.
+
+Scripts reach physics through `script::IPhysicsService`, an interface owned by the script
+AddOn. The runtime provides an adapter onto `PhysicsWorld`, so `engine_script` never
+depends on `engine_physics`.
+
+---
+
+## Scenes, Prefabs and Projects
+
+**Scenes.** A scene file (`.json` in the editor, `.kscene` for the runtime) is the output
+of `serialization::SceneSerializer`. Each component type has a serializer handler; AddOns
+register their own handlers (`Register<AddOn>SerializationHandlers` /
+`Register<AddOn>DeserializationHandlers`), so the core serializer never needs to know
+AddOn component types. `.kscene` is the same format without editor-only components.
+
+**Prefabs.** `addons/prefab` stores entity hierarchies as recipes
+(`PrefabEntityRecord`): transform, mesh/material references, collision, animation,
+scripts and physics components. `BuildPrefabFromWorldEntity` captures a hierarchy,
+`InstantiatePrefab` recreates it.
+
+**Projects.** A game project is a folder under `projects/` with a `krom-project.json`
+(name, runtime target, backend, asset root, scene order). CMake globs these files and
+creates one runtime executable per project and backend
+(`krom_runtime_<runtimeTarget>_<backend>`), linking the project's scripts. *Play* runs
+the game inside the editor (`GameSimulation`); *Export* builds that executable and copies
+it together with the content.
+
+*Export* always ships a release runtime: a Debug editor builds it in the sibling
+`x64-Release` directory, configuring it with CMake first if it does not exist yet. Outside
+Debug the runtime has no console window and the MSVC runtime DLLs are copied next to it,
+so the exported folder (`<Project>/Build/<config>-<backend>/`) runs without an installed
+Visual C++ Redistributable.
+
+Shaders are precompiled during export, as in other engines: the exported runtime is started
+once with `--warmup-shaders`, hidden and without an audio device, renders every scene of the
+scene order for a few frames and quits. This fills `shader-bin/` (and the IBL cache) in the
+export folder, so the player's PC only loads artifacts and needs no `dxc.exe` from the Vulkan
+SDK. Shader cache keys hash paths relative to the engine asset folder or the folder holding the
+cache, so the cache stays valid when the game folder is moved. Editor and runtimes have no console window:
+the log goes to `logs/<exe name>.log` next to the executable (`core/LogFile.hpp`, previous run
+kept as `.previous.log`); the export reports errors from the warm-up run.
+
+---
+
+## Editor
+
+The editor (`addons/editor`) is an AddOn that draws an ImGui UI (docking, multiple OS
+windows) on top of the rendered frame. The main UI code is split by area:
+
+- `EditorUI.cpp` — entry points (`DrawEditorPanels`, `DrawLightDebugLines`), layout,
+  transform math, viewport picking, editor camera
+- `EditorUIHierarchy.cpp` — hierarchy panel
+- `EditorUIInspector.cpp` — component sections and environment
+- `EditorUIProject.cpp` — start screen, dialogs, menu bar, project settings, prefab
+  save/spawn
+- `EditorUIViewport.cpp` — gizmos, snapping, OBB handles, collider wireframes
+
+Further windows have files of their own, for example the material graph
+(`EditorMaterialGraph.cpp`), the animation window and controller graph, the asset
+browser, the prefab window, the profiler and the AI assistant.
+
+Helpers shared between these files live in `namespace editor::detail` and are declared
+in `EditorUIInternal.hpp`; everything else stays file-local. Scene edits go through
+`EditorCommands`, which provides undo/redo via scene snapshots.
+
+*Play* simulates the game inside the editor with the same `GameSimulation` as the
+runtime; the project scripts come from the loaded script module.
 
 ---
 
@@ -577,8 +826,9 @@ public:
 ```
 
 Backends are registered as factories and selected by
-`DeviceFactory::BackendType { Null, DirectX11, DirectX12, OpenGL, Vulkan }`. This
-boundary is critical:
+`DeviceFactory::BackendType { Null, DirectX11, DirectX12, Vulkan }`. Registered
+backends are `Null`, `DirectX11` and `Vulkan`; `DirectX12` is only reserved in the
+enum. This boundary is critical:
 
 - the renderer decides what work needs to happen
 - the backend decides how that prepared work is executed
@@ -644,19 +894,31 @@ This is the layer where prepared renderer data becomes actual frame execution lo
 
 ## Parallelism Model
 
-The engine uses two distinct CPU work systems.
+The engine has two CPU work systems.
 
 ### JobSystem
 
 `jobs::JobSystem` provides worker-thread based execution for local data-parallel work
 (e.g. parallel extraction and draw-list building).
 
+The pool is a core service without any tie to rendering. It belongs to the engine
+host, not to the renderer: the `krom.h` runtime and the editor each own one pool,
+start it before its first user and stop it after the last one. The renderer gets it
+through `RenderSystem::SetJobSystem()` before `Initialize()` and passes it on to the
+frame stages and the `EnvironmentSystem`; without a pool it runs its jobs on the
+calling thread. Game code reaches the pool with `Krom::GetJobSystem()`, scripts with
+`IScriptContext::GetJobSystem()`, a program without a window simply creates a
+`jobs::JobSystem` of its own. Worker jobs must not call the device: GPU objects are
+created on the main thread.
+
 ### TaskGraph
 
-`jobs::TaskGraph` provides explicit task dependency management for staged work
-(used via `jobs::FrameScheduler`, e.g. by `Scene`).
+`jobs::TaskGraph` provides explicit task dependency management for staged work.
+`jobs::FrameScheduler` builds on it, but the engine's frame order does not use it: the
+game loop order is fixed in `GameSimulation::RunFrame`, the render order in the
+orchestrator.
 
-That is the right split. A renderer benefits from separating:
+The split keeps two things apart:
 
 - coarse frame dependency structure
 - local data-parallel work
@@ -679,6 +941,8 @@ The architecture holds together because every layer has a clear role.
 - `RenderFrameOrchestrator` executes the frame pipeline in explicit, inspectable stages
 - `rendergraph` compiles prepared work into an executable, validated frame structure
 - backend interfaces isolate API-specific execution
+- gameplay systems (scripts, physics, animation) run as AddOns in a fixed frame order
+  (`GameSimulation`) before the scene is extracted, without touching the render path
 
 That gives the engine a stable shape.
 
