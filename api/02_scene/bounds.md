@@ -48,8 +48,8 @@ the up-to-date `WorldTransformComponent`. The local bounds themselves come from
 
 ```cpp
 transformSystem.Update(world);
-boundsSystem.Update(world);            // reads WorldTransformComponent
-ExtractRenderData(world, renderQueue); // reads BoundsComponent.centerWorld
+boundsSystem.Update(world);                 // reads WorldTransformComponent
+loop.Tick(world, materials, view, timing);  // extraction reads BoundsComponent world values
 ```
 
 ---
@@ -61,6 +61,10 @@ BoundsSystem::ComputeBoundsForEntity(world, entity);
 ```
 
 Useful after a `SetParent` call or when only a subset of entities need their bounds refreshed outside the full system pass.
+
+To get the world AABB as `Update()` would write it *now* — even before the next
+`TransformSystem` pass — use `BoundsSystem::ComputeCurrentWorldBounds(world, entity, …)`.
+It walks the current local transforms of the parent chain.
 
 ---
 
@@ -81,4 +85,7 @@ if (b) {
 
 - Local extents default to `(1, 1, 1)`. Set them manually if no mesh is attached or before the asset is loaded.
 - `BoundsSystem` uses a conservative OBB-to-AABB approximation when transforming. The world AABB may be larger than the tightest fit when the entity is rotated.
-- Entities without a `BoundsComponent` are not culled by the renderer — they are always submitted for drawing.
+- Meshes loaded through the asset pipeline get a `BoundsComponent` automatically, and its
+  local extents are filled from the mesh. Without a `BoundsComponent` the mesh renderer
+  falls back to a point at the entity origin with radius 0, which gives wrong culling —
+  always add one to renderable entities you build by hand.

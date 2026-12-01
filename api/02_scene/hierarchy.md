@@ -19,6 +19,12 @@ scene.SetParent(wheel, parent);
 
 After `SetParent`, `wheel` receives a `ParentComponent` pointing to `parent`, and `parent` receives or updates a `ChildrenComponent` containing `wheel`.
 
+Both entities must be alive and different (checked with asserts in debug builds).
+`SetParent` keeps the child's **world** transform: it propagates transforms first and then
+recomputes the child's local position, rotation and scale relative to the new parent, so
+the child does not jump. Setting a parent that would create a cycle (the new parent is a
+descendant of the child) is refused with an error log.
+
 ---
 
 ## Removing a parent link
@@ -71,15 +77,24 @@ Children always inherit the world matrix of their parent. If a parent's transfor
 
 ## Destroying a hierarchy
 
-`Scene::DestroyEntity` destroys the entity and detaches it cleanly from any parent. It does not recursively destroy children — destroy each child explicitly if the entire subtree should be removed.
+`Scene::DestroyEntity` destroys the **whole subtree**: it destroys all children first
+(recursively), removes the entity from its parent's `ChildrenComponent` and from the root
+list, and then destroys the entity itself.
 
 ```cpp
-// Destroy all children first, then the parent
-for (EntityID child : scene.GetWorld().Get<ChildrenComponent>(parent)->children)
-    scene.DestroyEntity(child);
-
-scene.DestroyEntity(parent);
+scene.DestroyEntity(parent);   // parent and every descendant are gone
 ```
+
+To keep a child, detach it first:
+
+```cpp
+scene.DetachFromParent(wheel);
+scene.DestroyEntity(vehicle);  // wheel survives as a root entity
+```
+
+`World::DestroyEntity` (without `Scene`) destroys only the one entity and does **not**
+update the hierarchy components of its parent or children — prefer the `Scene` helper for
+anything that is part of a hierarchy.
 
 ---
 

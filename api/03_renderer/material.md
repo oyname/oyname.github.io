@@ -6,7 +6,13 @@ Materials describe **what is rendered**, **how it is shaded**, and **which fixed
 
 `MaterialSystem` stores and manages registered material descriptions. A material can be used directly or cloned as an instance. Instances inherit the base material setup and can override parameter values without changing the underlying pipeline as long as the pipeline-relevant state stays identical.
 
-Materials are not registered directly through `MaterialSystem::RegisterMaterial`. The correct entry point for full material creation is `MaterialRuntimeBridge::RegisterMaterial`, which combines a `MaterialDesc` with a `MaterialRuntimeDesc` and returns a `MaterialHandle`.
+`MaterialSystem::RegisterMaterial(desc)` only stores the logical description. The entry point for a material that can actually be rendered is `MaterialRuntimeBridge::RegisterMaterial`, which combines a `MaterialDesc` with a `MaterialRuntimeDesc` (shaders, pass, formats) and returns a `MaterialHandle`.
+
+> **Which path do I need?** Materials made in the editor's material editor are `.mat`
+> files: load them with `AssetPipeline::LoadMaterial` (or `Krom::LoadMaterial`) and assign
+> them — nothing on this page is required for that. Use the material AddOns (PBR / Lit /
+> Unlit) for materials built in code, and the low-level description below for custom
+> shaders.
 
 ---
 
@@ -22,12 +28,14 @@ Fields:
 | `surface` | `MaterialSurfaceType` | Surface behavior: `Opaque`, `Transparent`, `Cutout`, `Unlit`, `ShadowOnly` |
 | `features` | `MaterialFeatureFlags` | Bitmask of active material features |
 | `domain` | `MaterialDomain` | Where the material is used: `Mesh`, `Postprocess`, `UI`, `Shadow`, `DepthOnly`, `Debug` |
-| `parameters` | `vector<MaterialParam>` | Named typed parameters (float, vec4, texture, sampler) |
+| `parameters` | `vector<MaterialParam>` | Named typed parameters (float, vec2/3/4, int, bool, texture) — `MaterialParam` is an alias of `MaterialParameter` |
 | `textureSlots` | `vector<MaterialTextureSlot>` | Named texture bindings with semantic annotations |
-| `parameterLayout` | — | CB layout descriptor derived from parameter list |
-| `renderPolicy` | `MaterialRenderPolicy` | Engine-level policy: culling, shadow casting/receiving |
-| `sortLayer` | `uint32_t` | Sort layer for draw-order control |
-| `materialGraph` | — | Optional shader graph descriptor |
+| `parameterLayout` | `MaterialParameterLayout` | CB layout derived from the parameter list |
+| `textureBindingOverrides` | `unordered_map<string, uint32_t>` | Explicit texture slot per parameter name |
+| `perMaterialReflection` | `ReflectedConstantBuffer` | Per-material CB layout read from the shader (custom shaders) |
+| `renderPolicy` | `MaterialRenderPolicy` | Engine-level policy: blend, cull, depth, alpha test, shadows |
+| `sortLayer` | `uint8_t` | Sort layer for draw-order control |
+| `materialGraph` | `std::string` | Material graph source (graphs made in the editor), empty if none |
 
 ---
 
@@ -75,8 +83,14 @@ Commonly used flags:
 | `IblMap` | IBL environment contribution enabled |
 | `AlphaTest` | Alpha cutout test enabled |
 | `DoubleSided` | Disables backface culling |
+| `OpacityMap` | Opacity texture |
+| `VertexColor` | Multiply by vertex colors |
+| `Skinned` | Skeletal skinning in the vertex shader |
+| `Instanced` | Instanced drawing |
 | `Unlit` | No lighting, output base color directly |
 | `ShadowCaster` | Material participates in shadow pass |
+| `ChannelMap` | Channels packed freely into textures (material editor) |
+| `MaterialGraph` | Shading comes from a material graph |
 
 ---
 
@@ -88,21 +102,35 @@ Relevant fields:
 
 | Field | Type | Meaning |
 |---|---|---|
+| `blend` | `MaterialBlendPolicy` | Blending for transparent surfaces |
 | `cull.mode` | `MaterialCullMode` | `Back`, `Front`, or `None` |
+| `cull.doubleSided` | `bool` | `true` forces the cull mode to `None` |
+| `depth.test` / `depth.write` / `depth.compare` | `bool` / `bool` / `MaterialDepthCompare` | Depth state |
+| `alphaTest` / `alphaCutoff` | `bool` / `float` | Alpha cutout (default cutoff `0.5`) |
 | `castShadows` | `bool` | Whether the material casts shadows |
 | `receiveShadows` | `bool` | Whether the material receives shadows |
 
 ---
 
-## MaterialParam helpers
+## Building parameters
 
-Parameters are constructed with helper functions defined in the engine:
+`MaterialParam` (= `MaterialParameter`) holds a name, a type (`MaterialValueType`:
+`Float`, `Vec2`, `Vec3`, `Vec4`, `Int`, `Bool`, `Texture`, `Sampler`, `Buffer`), a value
+union (`f[4]`, `i`, `b`), a `texture`, a `buffer` and a `samplerIdx`. There are no public `Make…Param` helpers in
+the core — the material AddOns define small file-local helpers of that name for their own
+use. In your own code, write a helper like this or fill the struct directly:
 
 ```cpp
-MaterialParam MakeFloatParam(const char* name, float value);
-MaterialParam MakeVec4Param(const char* name, math::Vec4 v);
-MaterialParam MakeTextureParam(const char* name);
-MaterialParam MakeSamplerParam(const char* name, uint32_t samplerIdx);
+MaterialParam MakeFloatParam(const char* name, float value)
+{
+    MaterialParam p{};
+    p.name = name;
+    p.type = MaterialParam::Type::Float;
+    p.value.f[0] = value;
+    return p;
+}
+// MakeVec4Param, MakeTextureParam (type Texture) and MakeSamplerParam (type Sampler,
+// samplerIdx) follow the same pattern.
 ```
 
 ---
@@ -118,15 +146,22 @@ runtime.vertexShader   = vs;
 runtime.fragmentShader = fs;
 runtime.shadowShader   = shadow;
 runtime.vertexLayout   = vertexLayout;
-runtime.colorFormat    = Format::RGBA16_FLOAT;
-runtime.depthFormat    = Format::D32_FLOAT;
+runtime.colorFormat    = Format::RGBA16_FLOAT;      // default
+runtime.depthFormat    = Format::D24_UNORM_S8_UINT; // default
 ```
 
-Available `StandardRenderPasses` factories:
+Further fields: `shadowFragmentShader` (alpha-tested shadows), `rasterizer`,
+`depthStencil`, `blend`, `topology`.
+
+Available `StandardRenderPasses` functions (namespace `StandardRenderPasses` in
+`renderer/RenderPassRegistry.hpp`):
 
 - `StandardRenderPasses::Opaque()`
+- `StandardRenderPasses::Transparent()`
 - `StandardRenderPasses::Shadow()`
 - `StandardRenderPasses::Postprocess()`
+
+AddOns can register further passes in the `RenderPassRegistry`.
 
 ---
 
@@ -135,11 +170,7 @@ Available `StandardRenderPasses` factories:
 Use `MaterialRuntimeBridge::RegisterMaterial` to combine a `MaterialDesc` with a `MaterialRuntimeDesc` and obtain a handle:
 
 ```cpp
-MaterialParam MakeFloatParam(const char* name, float value) { ... }
-MaterialParam MakeVec4Param(const char* name, math::Vec4 v) { ... }
-MaterialParam MakeTextureParam(const char* name) { ... }
-MaterialParam MakeSamplerParam(const char* name, uint32_t idx) { ... }
-
+// Make…Param: your own helpers, see "Building parameters" above
 MaterialDesc desc{};
 desc.name    = "MyMaterial";
 desc.domain  = MaterialDomain::Mesh;
@@ -174,7 +205,7 @@ runtime.fragmentShader = fs;
 runtime.shadowShader   = shadow;
 runtime.vertexLayout   = vertexLayout;
 runtime.colorFormat    = Format::RGBA16_FLOAT;
-runtime.depthFormat    = Format::D32_FLOAT;
+runtime.depthFormat    = Format::D24_UNORM_S8_UINT;
 
 MaterialHandle mat = MaterialRuntimeBridge::RegisterMaterial(
     materialSystem, std::move(desc), runtime);
@@ -229,8 +260,9 @@ pbr::PbrMasterMaterial::Config cfg{};
 cfg.vs              = vs;
 cfg.fs              = fs;
 cfg.shadow          = shadow;
+cfg.shadowFs        = shadowPs;                  // optional: alpha-tested shadows
 cfg.vertexLayout    = layout;
-cfg.cullMode        = MaterialCullMode::Back;
+cfg.cullMode        = MaterialCullMode::Back;    // default: None
 cfg.castShadows     = true;
 cfg.receiveShadows  = true;
 
@@ -249,6 +281,10 @@ MaterialHandle mat = master.CreateInstance("MyCube")
     .DoubleSided(false)
     .Build();
 ```
+
+Builder methods: `BaseColor` (texture, `Vec4` or RGBA), `Normal(texture, strength)`,
+`Roughness`, `Metallic`, `Occlusion` (texture or value), `Specular`, `Emissive` (texture,
+`Vec4` or RGB), `Opacity`, `DoubleSided`, `AlphaTest(cutoff)`, `IBL`.
 
 The fluent builder sets the appropriate `MaterialFeatureFlags` for each method called. `Build()` looks up or creates the matching permutation and returns an instance handle ready for use.
 
@@ -299,16 +335,16 @@ Parameter data and material instance values do not by themselves create a separa
 Draw calls are sorted before submission to reduce state changes and preserve correct rendering order.
 
 ```cpp
-SortKey key = SortKey::ForOpaque    (domain, layer, pipelineHash, linearDepth);
-SortKey key = SortKey::ForTransparent(domain, layer, linearDepth);
-SortKey key = SortKey::ForUI        (layer, drawOrder);
+SortKey a = SortKey::ForFrontToBack    (pass, layer, pipelineHash, materialKey, linearDepth);
+SortKey b = SortKey::ForBackToFront    (pass, layer, linearDepth);
+SortKey c = SortKey::ForSubmissionOrder(pass, layer, drawOrder);
 ```
 
 Typical behavior:
 
-- opaque: grouped by pipeline and sorted front-to-back
-- transparent: sorted back-to-front
-- UI: sorted by explicit draw order or layer
+- opaque (`ForFrontToBack`): grouped by pipeline and material, then front-to-back
+- transparent (`ForBackToFront`): sorted back-to-front
+- UI / overlays (`ForSubmissionOrder`): explicit draw order within a layer
 
 ---
 
@@ -318,7 +354,8 @@ Typical behavior:
 
 Typical fields:
 
-- `cull.mode` — `MaterialCullMode::Back`, `Front`, or `None`
+- `cull.mode` — `MaterialCullMode::Back`, `Front`, or `None`; `cull.doubleSided` forces `None`
+- `depth`, `blend`, `alphaTest` / `alphaCutoff`
 - `castShadows` — whether the material contributes to the shadow pass
 - `receiveShadows` — whether the material receives shadowing
 

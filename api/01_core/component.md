@@ -85,13 +85,37 @@ light.color     = { 1.f, 0.95f, 0.8f };
 light.intensity = 3.f;
 ```
 
-### Misc
+### Collision
+
+| Component | Purpose |
+|---|---|
+| `ColliderComponent` | Any number of collider shapes (box, sphere, capsule), each with offset and orientation — used by physics and scene queries |
+| `OBBComponent` | Oriented box; with `isTrigger = true` a trigger volume for scripts |
+
+### Misc (core)
 
 | Component | Purpose |
 |---|---|
 | `NameComponent` | Debug / editor name string |
+| `GuidComponent` | Stable id string, used by scenes and prefabs |
 | `ActiveComponent` | Enable / disable an entity without destroying it |
-| `ParticleEmitterComponent` | Emission rate, lifetime, velocity, size, color over lifetime |
+| `VisibilityComponent` | Visibility flag of an entity |
+| `TagComponent` | Gameplay tag, searchable from scripts |
+| `FolderComponent` | Marks a hierarchy folder (no transform; children stay in world space) |
+
+### AddOn components (selection)
+
+| Component | AddOn | Registration |
+|---|---|---|
+| `ParticleEmitterComponent` | particles | `RegisterParticleComponents` |
+| `RigidBodyComponent`, `CharacterControllerComponent` | physics | `RegisterPhysicsComponents` |
+| `AudioSourceComponent`, `AudioListenerComponent` | audio | `RegisterAudioComponents` |
+| skeleton / animator components | animation | `RegisterAnimationComponents` |
+| reflection probe components | probes | `RegisterProbeComponents` |
+| post-process volume components | postprocess | `RegisterPostProcessComponents` |
+| `ScriptList` | script | registered by the script AddOn |
+
+The `krom.h` wrapper registers all of these for you.
 
 ---
 

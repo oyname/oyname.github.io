@@ -60,9 +60,17 @@ PipelineHandle csPipeline = device->CreatePipeline(compute);
 |---|---|---|
 | `fillMode` | `Solid` | `Wireframe` for debug |
 | `cullMode` | `Back` | `None` disables culling |
-| `frontFace` | `CCW` | Use `CW` for LookAtRH cameras |
-| `depthBias` | `0.f` | Offset for shadow maps |
-| `slopeScaledBias` | `0.f` | PCF shadow quality |
+| `frontFace` | `CCW` | Winding order of front faces |
+| `depthClip` | `true` | Clip against near/far planes |
+| `scissorTest` | `false` | Enable the scissor rectangle |
+| `depthBias` | `0.f` | Constant depth offset (shadow casters) |
+| `depthBiasClamp` | `0.f` | Upper limit of the depth bias |
+| `slopeScaledBias` | `0.f` | Slope-dependent depth offset (shadow casters) |
+
+Further `PipelineDesc` fields: `colorFormat` (default `RGBA8_UNORM_SRGB`), `depthFormat`
+(default `D24_UNORM_S8_UINT`), `sampleCount` (MSAA), up to `kMaxExtraColorTargets`
+additional color targets (`extraColorFormats`, `extraColorCount`, `extraColorWriteMask`)
+for multiple render targets such as the opaque pass's SSR output, and `debugName`.
 
 ---
 
@@ -93,13 +101,20 @@ Stores and retrieves pipelines by `PipelineKey`. Materials use this cache intern
 
 ```cpp
 PipelineCache cache;
-cache.Initialize(device);
 
-PipelineHandle p = cache.GetOrCreate(pipelineDesc, passTag);
+PipelineHandle p = cache.GetOrCreate(key, [&](const PipelineKey&) {
+    return device->CreatePipeline(desc);   // only called on a cache miss
+});
+cache.Contains(key);
+cache.Insert(key, handle);
 cache.Clear();
+
+cache.Size(); cache.HitCount(); cache.MissCount(); cache.ResetStats();
 ```
 
-Pipelines are keyed by a hash of the full `PipelineDesc`. Two descriptions that produce identical state return the same handle.
+Pipelines are keyed by a `PipelineKey` built from the pipeline-relevant state
+(`MaterialRuntimeBridge::BuildPipelineKey`). Two descriptions that produce identical
+state return the same handle.
 
 ---
 

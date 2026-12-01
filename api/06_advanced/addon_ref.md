@@ -35,13 +35,13 @@ If a module has no isolated build target, no clear public API, and no declared d
 
 ## AddOn Categories
 
-KROM currently supports three main AddOn categories.
+KROM has four main AddOn categories.
 
 ### 1. Backend AddOns
 
 Backend AddOns provide concrete `IDevice` implementations and related backend-specific logic.
 
-Typical examples: `dx11`, `opengl`, `vulkan`, `null`
+Shipped: `dx11`, `vulkan`, `null`
 
 Typical contents:
 
@@ -57,7 +57,8 @@ Typical contents:
 
 Feature AddOns extend the rendering framework through `IEngineFeature`.
 
-Typical examples: `forward`, future `deferred`, future `toon`, future `postfx`
+Shipped: `mesh_renderer`, `lighting`, `forward`, `shadow`, `gtao`, `contact_shadow`,
+`ssr`, `probes`, `surface_cache`, `outline`, `editor`
 
 Typical contents:
 
@@ -70,9 +71,33 @@ Typical contents:
 
 These AddOns provide convenience APIs or content-side helpers without changing core abstractions.
 
-Typical examples: `pbr`, future material helper libraries, shader authoring helpers
+Shipped: `pbr`, `lit`, `unlit` (materials), `camera`, `debug_draw`, `text`, `gltf`
+(importer), `postprocess`
 
 These usually expose helper types, builders, descriptors, or content conventions.
+
+### 4. Gameplay AddOns
+
+Components plus a system object that the host calls once per frame (through
+`GameSimulation` in the `krom.h` runtime and editor *Play*). No render feature.
+
+Shipped: `script`, `physics` (Jolt), `audio` (miniaudio), `animation`, `particles`,
+`prefab`, `gameplay` (`GameSimulation` itself). Physics, audio and particles are split into
+a `_data` library (components, serialization; always built) and the simulation library.
+
+### Map of all shipped AddOns
+
+| AddOn | Library | Kind |
+|---|---|---|
+| `dx11`, `vulkan`, `null` | `engine_<name>` | backend |
+| `forward`, `mesh_renderer`, `lighting`, `shadow`, `gtao`, `contact_shadow`, `ssr`, `probes`, `surface_cache`, `outline` | `engine_<name>` | render feature |
+| `unlit`, `lit`, `pbr` | `engine_<name>` | materials |
+| `camera`, `debug_draw`, `text`, `postprocess` | `engine_<name>` | library |
+| `particles`, `audio`, `physics` | `engine_<name>_data` + `engine_<name>` | gameplay system |
+| `animation`, `script`, `gameplay`, `prefab` | `engine_<name>` | gameplay system / data |
+| `gltf` | `engine_gltf` | importer |
+| `editor` | `engine_editor` | render feature + tools |
+| `mcp`, `ai_agent` | `engine_mcp`, `engine_ai_agent` | editor tools (not in the SDK) |
 
 ---
 
@@ -168,9 +193,22 @@ KROM uses three registration models depending on AddOn type.
 
 ---
 
-### 1. IEngineModule — lifecycle registration (primary model)
+### 0. What the shipped AddOns actually do
 
-This is the standard registration model for AddOns that need to participate in engine startup and shutdown, register ECS components, contribute render capabilities, or provide services to other modules.
+The shipped AddOns use plain functions that the host calls during startup:
+`Register<AddOn>Components(registry)`, `Register<AddOn>SerializationHandlers(serializer)`
+/ `…DeserializationHandlers(deserializer)`, and for render features a
+`Create<AddOn>Feature(...)` factory passed to `RenderSystem::RegisterFeature`. The
+`krom.h` runtime and the editor call all of these. This is the simplest way to write your
+own AddOn, and the one to follow unless you need the module system below.
+
+### 1. IEngineModule — lifecycle registration (optional)
+
+`core/ModuleSystem.hpp` provides a declarative module system with dependency validation,
+service lookup and automatic rollback. It is part of core and tested, but **none of the
+shipped AddOns uses it yet**; it is meant for AddOns that need to participate in engine
+startup and shutdown with declared dependencies, register ECS components, contribute
+capabilities, or provide services to other modules.
 
 Relevant engine contract:
 
@@ -576,7 +614,7 @@ public:
                RenderPipelineBuildResult& result) const override
     {
         (void)context;
-        result.resources = {};
+        result.backbuffer = UINT32_MAX;   // RG resource id of the final output
         return true;
     }
 };
@@ -619,8 +657,10 @@ target_link_libraries(my_app PRIVATE
 )
 ```
 
-There is no aggregate adapter library. Each AddOn is linked directly.
-If an application includes AddOn headers, it must link the corresponding target.
+On the direct engine path each AddOn is linked directly. If an application includes AddOn
+headers, it must link the corresponding target. The only aggregate is the `krom.h`
+wrapper (`engine_krom_wrapper_win32` / `_glfw`), which links the full feature and gameplay
+set for wrapper applications.
 
 ---
 

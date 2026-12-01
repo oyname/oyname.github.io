@@ -2,7 +2,11 @@
 
 `engine::renderer::IDevice` · `engine::renderer::ISwapchain` · `engine::renderer::IFence` · `engine::renderer::DeviceFactory`
 
-`IDevice` is the engine's central GPU abstraction. It owns backend initialization, resource creation and destruction, upload paths, pipeline creation, command-list creation, synchronization primitives, frame boundaries, and runtime capability reporting. Backends such as DX11, OpenGL, Vulkan, and Null are implemented in separate AddOns and register themselves through `DeviceFactory`.
+`IDevice` is the engine's central GPU abstraction. It owns backend initialization, resource creation and destruction, upload paths, pipeline creation, command-list creation, synchronization primitives, frame boundaries, and runtime capability reporting. The backends — DX11, Vulkan and Null — are implemented in separate AddOns and register themselves through `DeviceFactory`.
+
+> You normally never create a device yourself: `PlatformRenderLoop::Initialize` (or
+> `Krom::Graphics`) does it and `loop.GetRenderSystem().GetDevice()` returns it. This page
+> is for backend authors, tools and custom render paths.
 
 The interface is intentionally backend-neutral. Core code talks to `IDevice`; backend-specific headers stay in the AddOns.
 
@@ -42,24 +46,43 @@ Typical flow:
 
 Example flow:
 
-- check registration with `DeviceFactory::IsRegistered(...)`
-- call `DeviceFactory::EnumerateAdapters(...)`
-- select an adapter with `DeviceFactory::FindBestAdapter(...)`
-- create the backend with `DeviceFactory::Create(...)`
-- call `Initialize(desc)`
+```cpp
+using BT = renderer::DeviceFactory::BackendType;
 
-Available backend types in the current API:
+renderer::DeviceFactory::Registry backends;          // snapshot of the registered backends
+if (!backends.IsRegistered(BT::Vulkan))
+    return;
 
-- `DeviceFactory::BackendType::Null`
-- `DeviceFactory::BackendType::DirectX11`
-- `DeviceFactory::BackendType::DirectX12`
-- `DeviceFactory::BackendType::OpenGL`
-- `DeviceFactory::BackendType::Vulkan`
+std::vector<renderer::AdapterInfo> adapters = backends.EnumerateAdapters(BT::Vulkan);
+
+renderer::IDevice::DeviceDesc desc{};
+desc.adapterIndex = renderer::DeviceFactory::FindBestAdapter(adapters);
+desc.appName      = "MyTool";
+
+std::unique_ptr<renderer::IDevice> device = backends.Create(BT::Vulkan);
+if (!device || !device->Initialize(desc))
+    return;
+```
+
+`DeviceFactory` itself only has static helpers: `RegisterBackend`, `UnregisterBackend`
+(used by `DeviceFactory::Registrar` in the backend AddOns) and `FindBestAdapter`. Queries
+and creation go through a `DeviceFactory::Registry` object (`IsRegistered`,
+`IsAvailable`, `EnumerateAdapters`, `Create`).
+
+Backend types:
+
+| `BackendType` | Status |
+|---|---|
+| `Null` | no-op device for tests and headless runs (`engine_null`) |
+| `DirectX11` | shipped (`engine_dx11`) |
+| `Vulkan` | shipped (`engine_vulkan`) |
+| `DirectX12` | reserved in the enum; no backend is registered |
 
 Notes:
 
-- `Create(...)` can fall back to the Null backend if the requested backend is not available and Null is registered.
+- `Create(...)` returns `nullptr` (and logs an error) if the backend is not registered — there is no silent fallback to Null.
 - `EnumerateAdapters(...)` returns an empty vector if the backend is not registered or does not expose enumeration.
+- The `krom.h` helper `Krom::IsRendererAvailable(backend)` answers the same question for the wrapper.
 
 ---
 
@@ -96,7 +119,7 @@ Important clarifications:
 | `name` | `std::string` | Human-readable UTF-8 adapter name. |
 | `dedicatedVRAM` | `size_t` | Dedicated VRAM in bytes when known. Can be `0` if unknown. |
 | `isDiscrete` | `bool` | `true` for a discrete GPU, `false` for an integrated GPU. |
-| `featureLevel` | `int` | Backend-specific normalized capability score. DX11 uses values like `110` or `121`. OpenGL uses `major*10+minor`, for example `46` for GL 4.6. `0` means unknown. |
+| `featureLevel` | `int` | Backend-specific normalized capability score. DX11 uses `100`/`101`/`110`/`111`/`120`/`121`. `0` means unknown. |
 
 `DeviceFactory::FindBestAdapter(...)` currently chooses:
 
@@ -115,18 +138,14 @@ Use `IDevice::CreateSwapchain(...)` to create the presentation chain for a nativ
 
 | Field | Type | Meaning |
 |---|---|---|
-| `nativeWindowHandle` | `void*` | Native platform window handle. Required for presentation. |
-| `width` | `uint32_t` | Backbuffer width. |
-| `height` | `uint32_t` | Backbuffer height. |
-| `bufferCount` | `uint32_t` | Number of backbuffers. |
+| `windowHandle` | `platform::NativeWindowHandle` | Typed native window handle (from `IWindow::GetNativeWindowHandle()`); backends check its `backend` field (Win32 or GLFW). Required for presentation. |
+| `width` | `uint32_t` | Backbuffer width (default `1280`). |
+| `height` | `uint32_t` | Backbuffer height (default `720`). |
+| `bufferCount` | `uint32_t` | Number of backbuffers (default `2`). |
 | `format` | `Format` | Swapchain color format. Defaults to `Format::BGRA8_UNORM_SRGB`. |
 | `vsync` | `bool` | Presentation synchronization preference. |
+| `windowMode` | `platform::WindowMode` | Window mode the swapchain is created for (fullscreen handling). |
 | `debugName` | `std::string` | Optional name for diagnostics. |
-| `openglMajor` | `int` | Requested OpenGL major version. Ignored by non-OpenGL backends. |
-| `openglMinor` | `int` | Requested OpenGL minor version. Ignored by non-OpenGL backends. |
-| `openglDebugContext` | `bool` | Requests an OpenGL debug context. Ignored by non-OpenGL backends. |
-
-This is easy to miss: OpenGL-specific context versioning lives in the **swapchain description**, not in `DeviceDesc`.
 
 ### `ISwapchain` operations
 
@@ -143,6 +162,7 @@ This is easy to miss: OpenGL-specific context versioning lives in the **swapchai
 | `NeedsRecreate()` | Whether the swapchain needs recreation. |
 | `QueryFrameStatus()` | Returns structured frame-status information. |
 | `GetRuntimeDesc()` | Returns backend/runtime details about the swapchain implementation. |
+| `GetBackbufferFormat()` | Format of the backbuffer. |
 
 ---
 
@@ -195,11 +215,13 @@ Shaders can be created from:
 
 Destroy with `DestroyShader(...)`.
 
-The exact bytecode or source path depends on the backend. In current project usage:
+All engine shaders are HLSL. The shader pipeline compiles them per backend:
 
-- DX11 commonly uses HLSL source and backend compilation
-- OpenGL commonly uses GLSL source
-- Vulkan requires SPIR-V-capable handling, either loaded or produced through the shader pipeline/runtime
+- DX11 consumes DXBC (Shader Model 5, compiled with the D3D compiler)
+- Vulkan consumes SPIR-V (compiled from the same HLSL with `dxc`)
+
+You rarely call these functions directly — `ShaderRuntime` prepares and caches shaders
+(see [Shader](../06_advanced/shader_system)).
 
 ### Pipelines
 
@@ -219,9 +241,14 @@ Higher-level systems such as `MaterialSystem` and the pipeline cache typically d
 
 ### Samplers
 
-Create with `CreateSampler(const SamplerDesc&)`.
+Create with `CreateSampler(const SamplerDesc&)`, which returns a `uint32_t` sampler index.
 
 Samplers are device-level objects in the abstraction. Binding is performed later by command lists and backend descriptor/binding paths.
+
+### Reading back
+
+`ReadTexturePixels(...)` copies texture contents back to the CPU (screenshots, probe
+bakes, tests). It waits for the GPU and is not meant for per-frame use.
 
 ---
 
@@ -253,7 +280,7 @@ Use runtime queries instead:
 - is dedicated
 - can present
 
-This is important because DX11/OpenGL style backends usually behave like graphics-queue-centric implementations, while Vulkan can expose richer queue separation.
+This is important because DX11 behaves like a graphics-queue-centric implementation, while Vulkan can expose richer queue separation.
 
 ---
 
@@ -386,8 +413,14 @@ The device exposes lightweight runtime diagnostics:
 | Method | Meaning |
 |---|---|
 | `GetDrawCallCount()` | Number of draw calls recorded in the last frame. |
-| `GetBackendName()` | Backend identifier such as `"DirectX11"`, `"OpenGL"`, `"Vulkan"`, or `"Null"`. |
+| `GetBackendName()` | Backend identifier such as `"DirectX11"`, `"Vulkan"`, or `"Null"`. |
+| `GetAdapterInfo()` | The `AdapterInfo` of the active adapter. |
+| `GetShaderTargetProfile()` | Shader target the backend consumes (`DirectX11_SM5`, `Vulkan_SPIRV`, …). |
+| `GetClipSpaceAdjustment()` / `GetShadowClipSpaceAdjustment()` | Matrix that maps the engine's projection convention to the backend's clip space. |
 | `SupportsFeature(feature)` | Backend-specific feature query, for example compute support. |
+| `SupportsTextureFormat(format)` | Whether a texture format can be created. |
+| `GetBackendFrameDiagnostics()` | Per-frame backend timings (begin frame, acquire, submit, present, GPU frame) and descriptor counters. |
+| GPU timestamps | `GetGpuTimestampCapacity`, `SetGpuTimestampsEnabled`, `GetGpuTimestampFrameId`, `TakeCompletedGpuTimestamps` — used by the GPU pass profiler (`RenderSystem::SetGpuPassTimingEnabled`). |
 
 In the current codebase, backends implement `SupportsFeature(...)` individually. Treat it as a runtime capability query, not as a compile-time guarantee.
 
@@ -442,6 +475,6 @@ The current interface is no longer just a thin DX11 wrapper. It already exposes 
 - resource-state introspection
 - ownership-transfer and multi-queue preparation reporting
 
-At the same time, legacy-style backends like DX11 and OpenGL are still supported through compatible adapters.
+At the same time, an immediate-style backend like DX11 is still supported through compatible adapters.
 
 That hybrid model is the key to understanding the current API: it is backend-neutral, but it is shaped around an increasingly explicit renderer core.

@@ -4,6 +4,11 @@
 
 A frame graph that manages pass ordering, resource lifetimes, and barrier placement. Each frame is described by declaring passes and the resources they read or write. The graph compiles a dependency-sorted execution plan and issues barriers automatically.
 
+> In the engine you do not build the frame graph by hand: the active render pipeline
+> (registered by the forward AddOn) builds it from a frame recipe and the registered pass
+> contributors, and `FrameGraphStage` caches one compiled graph per view. This page is for
+> writing your own pipeline or pass contributor (see [Custom AddOns](../06_advanced/custom_addons)).
+
 ---
 
 ## Basic setup
@@ -33,6 +38,9 @@ rg.AddPass("ForwardOpaque")
     });
 ```
 
+`AddPass(name, type)` takes an optional `RGPassType` (`Graphics` — default, `Compute`,
+`Transfer`). `SetEnabled(false)` on the builder keeps a pass in the graph but skips it.
+
 Passes declare their resource access upfront. The graph uses these declarations to determine ordering and to plan transitions — the execute lambda does not need to insert barriers manually.
 
 ---
@@ -53,7 +61,16 @@ RGResourceID hdrColor = rg.CreateTransientRenderTarget(
 RGResourceID shadowMap = rg.CreateTransientRenderTarget(
     "ShadowMap", 2048, 2048, Format::D32_FLOAT,
     RGResourceKind::ShadowMap);
+
+// MSAA target: last parameter is the sample count
+RGResourceID msaaColor = rg.CreateTransientRenderTarget(
+    "SceneMSAA", width, height, Format::RGBA16_FLOAT, RGResourceKind::RenderTarget, 4u);
 ```
+
+`ImportRenderTarget(rt, tex, name, w, h, fmt, externalOutput, kind)` imports a target that
+lives outside the graph; `ImportTexture(tex, name, w, h, fmt)` imports a read-only texture.
+`RGResourceKind`: `Backbuffer`, `ColorTexture`, `RenderTarget`, `DepthStencil`, `Buffer`,
+`StorageBuffer`, `ShadowMap`, `HistoryBuffer`.
 
 ---
 
@@ -65,6 +82,7 @@ RGResourceID shadowMap = rg.CreateTransientRenderTarget(
 | `WriteDepthStencil(id)` | Depth write |
 | `ReadDepthStencil(id)` | Depth read (e.g. shadow sampling) |
 | `ReadTexture(id)` | Shader resource view |
+| `ReadRenderTarget(id)` | Read a render target written earlier in the frame |
 | `WriteStorageBuffer(id)` | UAV / compute write |
 | `Present(id)` | Transition to present |
 | `ReadHistoryBuffer(id)` | Previous frame's value |

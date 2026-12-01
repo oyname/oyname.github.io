@@ -24,12 +24,32 @@ jobs.IsParallel()   // false when WorkerCount == 0 (single-threaded fallback)
 
 ---
 
+## Who owns the pool
+
+The job system belongs to the **host**, not to the renderer: the `krom.h` runtime and the
+editor each own one pool and lend it to the renderer (`RenderSystem::SetJobSystem`), the
+asset pipeline and the scripts. Use the existing pool instead of creating a second one:
+
+| Where | Access |
+|---|---|
+| wrapper | `Krom::GetJobSystem()` |
+| scripts | `ctx.GetJobSystem()` |
+| own program without a window | create a `jobs::JobSystem` yourself |
+
+> **Never call device or render functions from a job.** GPU objects are created and
+> uploaded on the main thread only.
+
+---
+
 ## Fire and forget
 
 ```cpp
 jobs.DispatchBackground([]() {
     BuildNavMesh();
 });
+
+// Frame-priority jobs run before background jobs; returns false during shutdown
+bool queued = jobs.Dispatch([]() { /* ... */ }, jobs::JobPriority::Frame);
 ```
 
 ---
@@ -55,7 +75,7 @@ if (result.Failed())
 
 ```cpp
 std::future<jobs::ValueResult<Mesh>> future = jobs.DispatchReturn([]() -> Mesh {
-    return ParseOBJ("cube.obj");
+    return BuildNavigationMesh(levelData);   // your own CPU work
 });
 
 auto result = future.get();
@@ -101,7 +121,7 @@ jobs.ParallelFor(count, [&](size_t begin, size_t end) -> jobs::TaskResult {
 jobs.WaitIdle();
 ```
 
-Blocks the calling thread until all queued tasks have completed. Use at shutdown or at explicit synchronization points (e.g. end of loading phase).
+Blocks the calling thread until all queued tasks have completed. Use at shutdown or at explicit synchronization points (e.g. end of loading phase). **Never call it from a worker thread.**
 
 ---
 
@@ -123,4 +143,5 @@ result.errorMessage                 // nullptr on success
 - `JobSystem` is non-copyable.
 - Tasks must not capture references to stack variables that may go out of scope before the task completes.
 - `ParallelFor` blocks until all batches finish — it is synchronous from the caller's perspective.
-- When `WorkerCount` is 0, `DispatchBackground` runs the task immediately on the calling thread. This makes single-threaded debugging straightforward.
+- A `JobSystem` that was never initialized has 0 workers: every dispatch then runs immediately on the calling thread. This makes single-threaded debugging straightforward. (`Initialize(0)` does **not** mean zero workers — it means `hardware_concurrency - 1`.)
+- `jobs::TaskGraph` (explicit task dependencies) exists in core as well, but the engine's frame order does not use it.

@@ -29,39 +29,39 @@ This document describes the public API and the engine contract exposed by these 
 ### Primary implementations
 
 - `src/renderer/ShaderCompiler.cpp`
+- `src/renderer/ShaderRuntime.cpp`
 - `src/renderer/ShaderRuntimeAssets.cpp`
 - `src/renderer/ShaderRuntimeMaterials.cpp`
 - `src/renderer/ShaderRuntimeResources.cpp`
-- `src/renderer/ShaderCompilerD3D.cpp`
-- `src/renderer/ShaderCompilerDXC.cpp`
-- `src/renderer/ShaderCompilerGLSL.cpp`
-- `src/renderer/ShaderCompilerSPIRV.cpp`
-- `src/renderer/ShaderCompilerShared.cpp`
+- `src/renderer/ShaderCompilerD3D.cpp` — DXBC via the D3D compiler (DX11)
+- `src/renderer/ShaderCompilerDXC.cpp` — SPIR-V via `dxc` (Vulkan)
+- `src/renderer/ShaderCompilerSPIRV.cpp` — SPIR-V reflection / contract
+- `src/renderer/ShaderCompilerShared.cpp` — cache keys, cache folder, includes
+- `src/renderer/ShaderConstantBufferReflection.cpp`, `ShaderParameterLayout.cpp`
+- `src/renderer/ShaderToolPaths.cpp` — locating `fxc` / `dxc`
 
-### Project shader source directory
+### Engine shader directory
 
-- `assets/`
+- `shaders/` (copied next to every executable)
 
-Observed logical shader families:
+All engine shaders are **HLSL**, written once and compiled for DX11 and Vulkan. Families
+include `fullscreen`, `passthrough`, `quad_unlit`, `lit`, `pbr_lit`, `pbr_forward_plus`,
+`shadow`, `shadow_pbr` and the `skinned_*` variants, plus shared include files
+(`krom_platform.hlsl`, `pbr_*.hlsl`, `shadow_*.hlsl`, `surface_cache_*.hlsl`, …).
 
-- `fullscreen`
-- `passthrough`
-- `pbr_lit`
-- `quad_unlit`
-- `triangle_color`
-
-Observed file naming convention:
+File naming convention:
 
 | Pattern | Meaning |
 |---|---|
-| `name.hlslvs` | HLSL vertex shader source |
-| `name.hlslps` | HLSL pixel shader source |
-| `name.vert` | GLSL vertex shader source |
-| `name.frag` | GLSL fragment shader source |
-| `name_vk.vert` | Vulkan-target GLSL vertex shader source |
-| `name_vk.frag` | Vulkan-target GLSL fragment shader source |
+| `name.vs.hlsl` | vertex shader |
+| `name.ps.hlsl` | pixel (fragment) shader |
+| `name.cs.hlsl` | compute shader |
+| `name.hlsl` | include file |
 
-This naming is a **project asset convention**, not a C++ API type.
+The stage is taken from this suffix when a shader is loaded (the older `.hlslvs` /
+`.hlslps` suffixes are still recognized). This naming is an **asset convention**, not a
+C++ API type. Custom material shaders are described in the engine repository's
+`doc/custom_shader_guide.md`.
 
 ---
 
@@ -109,11 +109,11 @@ enum class ShaderTargetProfile : uint8_t
     DirectX11_SM5,
     DirectX12_SM6,
     Vulkan_SPIRV,
-    OpenGL_GLSL450,
 };
 ```
 
-Represents the concrete runtime compilation target.
+Represents the concrete runtime compilation target. In practice `DirectX11_SM5` and
+`Vulkan_SPIRV`; `DirectX12_SM6` exists for a future backend.
 
 ### 3.4 `engine::assets::ShaderDependencyRecord`
 
@@ -232,8 +232,19 @@ public:
                                              ShaderVariantFlag flags,
                                              assets::CompiledShaderArtifact& outCompiled,
                                              std::string* outError = nullptr);
+    [[nodiscard]] static bool LoadCachedVariant(/* asset, target, flags, out */);  // disk cache lookup
+
+    // Shader cache on disk (shader-bin/) and the engine asset folder used for cache keys
+    static void SetCacheDirectory(const std::filesystem::path& dir) noexcept;
+    [[nodiscard]] static std::filesystem::path GetCacheDirectory();
+    static void SetEngineAssetDirectory(const std::filesystem::path& dir) noexcept;
 };
 ```
+
+Compiled variants are stored on disk in the cache directory. The cache key hashes paths
+relative to the engine asset folder or the cache folder, so a moved game keeps its cache.
+The environment variables `KROM_SHADER_CACHE_DIR` and `KROM_SHADER_CACHE_GENERATION`
+override the folder and invalidate old entries.
 
 ### 4.2 `ResolveTargetProfile`
 
@@ -269,7 +280,6 @@ Maps the device target profile to an API namespace.
 | `DirectX11_SM5` | `ShaderTargetApi::DirectX11` |
 | `DirectX12_SM6` | `ShaderTargetApi::DirectX12` |
 | `Vulkan_SPIRV` | `ShaderTargetApi::Vulkan` |
-| `OpenGL_GLSL450` | `ShaderTargetApi::OpenGL` |
 | other | `ShaderTargetApi::Generic` |
 
 ### 4.4 `ResolveBinaryFormat`
@@ -287,7 +297,6 @@ Returns the runtime-consumable binary format expected for the given target profi
 | `Vulkan_SPIRV` | `ShaderBinaryFormat::Spirv` |
 | `DirectX11_SM5` | `ShaderBinaryFormat::Dxbc` |
 | `DirectX12_SM6` | `ShaderBinaryFormat::Dxil` |
-| `OpenGL_GLSL450` | `ShaderBinaryFormat::GlslSource` |
 | `Null` | `ShaderBinaryFormat::SourceText` |
 | `Generic` | `ShaderBinaryFormat::SourceText` |
 
@@ -364,6 +373,16 @@ Maps engine variant bits to compiler preprocessor defines.
 | `DoubleSided` | `KROM_DOUBLE_SIDED` |
 | `ORMMap` | `KROM_ORM_MAP` |
 | `IBLMap` | `KROM_IBL` |
+| `NormalMapBC5` | `KROM_NORMALMAP_BC5` |
+| `ChannelMap` | `KROM_CHANNEL_MAP` |
+| `MaterialGraph` | `KROM_MATERIAL_GRAPH` |
+| `Shadowless` | `KROM_SHADOWS_NONE` |
+| `Shadow2DOnly` | `KROM_SHADOWS_2D_ONLY` |
+| `DepthPrepass` | `KROM_DEPTH_PREPASS` |
+| `SsrOutput` | `KROM_SSR_OUTPUT` |
+
+For the Vulkan target the compiler also adds `KROM_VULKAN` and
+`KROM_VULKAN_PUSH_PER_OBJECT` (per-object data as push constants).
 
 ### 4.9 `CompileVariant`
 
@@ -393,7 +412,6 @@ enum class ShaderTargetApi : uint8_t
     DirectX11,
     DirectX12,
     Vulkan,
-    OpenGL,
 };
 ```
 
@@ -557,7 +575,29 @@ struct TexSlots
     static constexpr uint32_t PassSRV2       = 10u;
     static constexpr uint32_t HistoryBuffer  = 11u;
     static constexpr uint32_t BloomTexture   = 12u;
-    static constexpr uint32_t COUNT          = 16u;
+    static constexpr uint32_t GraphTexture2  = 16u;   // material graph textures
+    static constexpr uint32_t GraphTexture3  = 17u;
+    static constexpr uint32_t FeatureCubeArray = 18u; // e.g. reflection probes
+    static constexpr uint32_t FeatureTexture   = 19u;
+    static constexpr uint32_t ContactShadow    = 20u;
+    static constexpr uint32_t GlobalIllumination = 21u;
+    static constexpr uint32_t COUNT          = 22u;
+};
+```
+
+### 6.2b Structured buffer slots
+
+```cpp
+struct BufSRVSlots
+{
+    static constexpr uint32_t ObjectConstants = 9u;   // StructuredBuffer<PerObject>, vertex
+    static constexpr uint32_t LightBuffer     = 10u;  // Forward+ lights
+    static constexpr uint32_t TileHeaders     = 11u;  // Forward+ tiles
+    static constexpr uint32_t LightIndices    = 12u;
+    static constexpr uint32_t BonePalette     = 13u;  // skinning, vertex only
+    static constexpr uint32_t ShadowLights    = 14u;
+    static constexpr uint32_t ShadowViews     = 15u;
+    static constexpr uint32_t COUNT           = 16u;
 };
 ```
 
@@ -593,8 +633,9 @@ struct BindingRegisterRanges
     static constexpr uint32_t RegisterSpace      = 0u;
     static constexpr uint32_t ConstantBufferBase = 0u;
     static constexpr uint32_t ShaderResourceBase = 16u;
-    static constexpr uint32_t SamplerBase        = 32u;
+    static constexpr uint32_t SamplerBase        = 40u;   // behind the 22 + 2 reserved texture bindings
     static constexpr uint32_t UnorderedAccessBase= 48u;
+    static constexpr uint32_t BufferSRVBase      = 64u;
 
     static constexpr uint32_t CB(uint32_t slot)  noexcept;
     static constexpr uint32_t SRV(uint32_t slot) noexcept;
@@ -611,10 +652,12 @@ This maps engine logical slots to linear API binding indices.
 |---|---|
 | constant buffers | `0` |
 | shader resources | `16` |
-| samplers | `32` |
+| samplers | `40` |
 | unordered access | `48` |
+| structured buffers | `64` |
 
-Shader source layouts must match these offsets.
+Shader source layouts must match these offsets. On Vulkan the binding of a structured
+buffer is `64 + BufSRVSlots::…`.
 
 ### 6.6 Descriptor state records
 
@@ -631,26 +674,33 @@ Defined in `include/renderer/RendererTypes.hpp`.
 ### 7.1 `ShaderVariantFlag`
 
 ```cpp
-enum class ShaderVariantFlag : uint32_t
+enum class ShaderVariantFlag : uint64_t
 {
-    None             = 0u,
-    Skinned          = 1u << 0,
-    VertexColor      = 1u << 1,
-    AlphaTest        = 1u << 2,
-    NormalMap        = 1u << 3,
-    Unlit            = 1u << 4,
-    ShadowPass       = 1u << 5,
-    Instanced        = 1u << 6,
-    BaseColorMap     = 1u << 7,
-    MetallicMap      = 1u << 8,
-    RoughnessMap     = 1u << 9,
-    OcclusionMap     = 1u << 10,
-    EmissiveMap      = 1u << 11,
-    OpacityMap       = 1u << 12,
-    PBRMetalRough    = 1u << 13,
-    DoubleSided      = 1u << 14,
-    ORMMap           = 1u << 15,
-    IBLMap           = 1u << 16,
+    None             = 0ull,
+    Skinned          = 1ull << 0,
+    VertexColor      = 1ull << 1,
+    AlphaTest        = 1ull << 2,
+    NormalMap        = 1ull << 3,
+    Unlit            = 1ull << 4,
+    ShadowPass       = 1ull << 5,
+    Instanced        = 1ull << 6,
+    BaseColorMap     = 1ull << 7,
+    MetallicMap      = 1ull << 8,
+    RoughnessMap     = 1ull << 9,
+    OcclusionMap     = 1ull << 10,
+    EmissiveMap      = 1ull << 11,
+    OpacityMap       = 1ull << 12,
+    PBRMetalRough    = 1ull << 13,
+    DoubleSided      = 1ull << 14,
+    ORMMap           = 1ull << 15,
+    IBLMap           = 1ull << 16,
+    NormalMapBC5     = 1ull << 17,
+    ChannelMap       = 1ull << 18,
+    Shadowless       = 1ull << 19,
+    Shadow2DOnly     = 1ull << 20,
+    MaterialGraph    = 1ull << 21,
+    SsrOutput        = 1ull << 22,
+    DepthPrepass     = 1ull << 23,
 };
 ```
 
@@ -846,19 +896,26 @@ public:
     void SetAssetRegistry(assets::AssetRegistry* registry) noexcept;
     [[nodiscard]] assets::AssetRegistry* GetAssetRegistry() const noexcept;
 
-    [[nodiscard]] bool CollectShaderRequests(const MaterialSystem& materials,
+    // IShaderMaterialSource: the material view the runtime reads (MaterialSystem implements it)
+    [[nodiscard]] bool CollectShaderRequests(const IShaderMaterialSource& materials,
                                              std::vector<ShaderHandle>& outRequests) const;
-    [[nodiscard]] bool CollectMaterialRequests(const MaterialSystem& materials,
+    [[nodiscard]] bool CollectMaterialRequests(const IShaderMaterialSource& materials,
                                                std::vector<MaterialHandle>& outRequests) const;
 
     [[nodiscard]] ShaderHandle PrepareShaderAsset(ShaderHandle shaderAssetHandle);
     [[nodiscard]] bool CommitShaderRequests(const std::vector<ShaderHandle>& requests);
     [[nodiscard]] bool PrepareAllShaderAssets();
+    [[nodiscard]] bool ParallelCompileAllShaderAssets(jobs::JobSystem& jobSystem);
 
-    [[nodiscard]] bool PrepareMaterial(const MaterialSystem& materials, MaterialHandle material);
-    [[nodiscard]] bool CommitMaterialRequests(const MaterialSystem& materials,
+    [[nodiscard]] bool PrepareMaterial(const IShaderMaterialSource& materials, MaterialHandle material);
+    [[nodiscard]] bool CommitMaterialRequests(const IShaderMaterialSource& materials,
                                               const std::vector<MaterialHandle>& requests);
-    [[nodiscard]] bool PrepareAllMaterials(const MaterialSystem& materials);
+    [[nodiscard]] bool PrepareAllMaterials(const IShaderMaterialSource& materials);
+
+    // Background compiles (export warm-up): materials whose shaders are pending are skipped
+    [[nodiscard]] bool HasPendingShaderCompiles() const noexcept;
+    [[nodiscard]] bool IsShaderCompilePending(ShaderHandle shaderAssetHandle) const noexcept;
+    [[nodiscard]] ShaderCompileProgress GetShaderCompileProgress() const;
 
     [[nodiscard]] const MaterialGpuState* GetMaterialState(MaterialHandle material) const noexcept;
     [[nodiscard]] const ShaderAssetStatus* GetShaderStatus(ShaderHandle shaderAssetHandle) const noexcept;
@@ -869,22 +926,31 @@ public:
     [[nodiscard]] const ShaderVariantCache& GetVariantCache() const noexcept;
 
     [[nodiscard]] bool BindMaterial(ICommandList& cmd,
-                                    const MaterialSystem& materials,
+                                    const IShaderMaterialSource& materials,
                                     MaterialHandle material,
                                     BufferHandle perFrameCB,
                                     BufferHandle perObjectCB,
                                     BufferHandle perPassCB = BufferHandle::Invalid(),
-                                    RenderPassTag passOverride = RenderPassTag::Opaque);
+                                    RenderPassID passOverride = StandardRenderPasses::Opaque());
 
     [[nodiscard]] bool BindMaterialWithRange(ICommandList& cmd,
-                                             const MaterialSystem& materials,
+                                             const IShaderMaterialSource& materials,
                                              MaterialHandle material,
                                              BufferHandle   perFrameCB,
+                                             BufferBinding  perFrameBinding,
                                              BufferBinding  perObjectBinding,
-                                             BufferBinding  perPassBinding = {},
-                                             RenderPassTag  passOverride = RenderPassTag::Opaque);
+                                             BufferBinding  perPassBinding,
+                                             const PerObjectConstants* perObjectConstants = nullptr,
+                                             RenderPassID   passOverride = StandardRenderPasses::Opaque(),
+                                             SceneDepthMode depthMode = SceneDepthMode::Material);
 
-    [[nodiscard]] bool ValidateMaterial(const MaterialSystem& materials,
+    // Only the per-object binding (push constants on Vulkan, CB range otherwise) — for
+    // consecutive draws with the same material after one BindMaterialWithRange.
+    void UpdatePerObjectBinding(ICommandList& cmd,
+                                BufferBinding perObjectBinding,
+                                const PerObjectConstants* perObjectConstants);
+
+    [[nodiscard]] bool ValidateMaterial(const IShaderMaterialSource& materials,
                                         MaterialHandle material,
                                         std::vector<ShaderValidationIssue>& outIssues) const;
 
@@ -1110,13 +1176,15 @@ if (!ok)
     // inspect validation issues or shader status here
 }
 
-shaderRuntime.BindMaterialWithRange(cmd,
-                                    materialSystem,
-                                    materialHandle,
-                                    perFrameCB,
-                                    perObjectBinding,
-                                    perPassBinding,
-                                    RenderPassTag::Opaque);
+(void)shaderRuntime.BindMaterialWithRange(cmd,
+                                          materialSystem,
+                                          materialHandle,
+                                          perFrameCB,
+                                          perFrameBinding,
+                                          perObjectBinding,
+                                          perPassBinding,
+                                          &perObjectConstants,
+                                          StandardRenderPasses::Opaque());
 ```
 
 ---

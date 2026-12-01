@@ -14,11 +14,16 @@ struct TransformComponent {
     Quat localRotation = Quat::Identity();
     Vec3 localScale    { 1.f, 1.f, 1.f };
 
-    bool     dirty        = true;
-    uint32_t localVersion = 1u;
-    uint32_t worldVersion = 0u;
+    bool inheritParentScale = true;   // false: ignore the parent's scale
 
-    void SetEulerDeg(float pitch, float yaw, float roll) noexcept;
+    bool     dirty              = true;
+    uint32_t localVersion       = 1u;
+    uint32_t worldVersion       = 0u;
+    uint32_t parentWorldVersion = 0u;
+
+    void SetEulerDeg(float pitch, float yaw, float roll) noexcept;          // absolute
+    void RotateLocalEulerDeg(float pitch, float yaw, float roll) noexcept;  // around own axes
+    void RotateWorldEulerDeg(float pitch, float yaw, float roll) noexcept;  // around world axes
 };
 ```
 
@@ -30,10 +35,11 @@ t->localPosition = { 1.f, 0.f, 0.f };
 t->dirty = true;
 ```
 
-`SetEulerDeg` marks dirty automatically:
+The rotation helpers mark dirty automatically:
 
 ```cpp
-t->SetEulerDeg(0.f, 90.f, 0.f);
+t->SetEulerDeg(0.f, 90.f, 0.f);          // set absolute rotation
+t->RotateLocalEulerDeg(0.f, 10.f, 0.f);  // add 10° yaw around the entity's own up axis
 ```
 
 ---
@@ -53,9 +59,14 @@ struct WorldTransformComponent {
 All fields are updated by `TransformSystem::Update()`. Read them during render extraction or physics — do not write to them in gameplay code.
 
 ```cpp
-const auto* world = ecs.Get<WorldTransformComponent>(entity);
-Vec3 worldPos = world->matrix.TranslationColumn();
+const auto* wt = world.Get<WorldTransformComponent>(entity);
+Vec3 worldPos = wt->position;          // decomposed values are stored directly
+Quat worldRot = wt->rotation;
 ```
+
+To get the world transform of an entity *right now*, before the next `TransformSystem`
+pass (e.g. right after moving its parent), use
+`TransformSystem::ComputeCurrentWorldTransform(world, entity)`.
 
 ---
 
@@ -105,5 +116,8 @@ scene.PropagateTransforms();  // calls TransformSystem::Update internally
 // Correct frame order
 transforms.Update(world);
 bounds.Update(world);            // or bounds.Update(world, jobSystem)
-ExtractRenderData(world, renderQueue);
+loop.Tick(world, materials, view, timing);   // render extraction reads the results
 ```
+
+In the `krom.h` runtime and in editor *Play*, `GameSimulation` runs both systems for you
+after scripts, physics and animation (see [System](../01_core/system)).

@@ -12,10 +12,12 @@ The IBL (Image-Based Lighting) system provides environment-based diffuse irradia
 
 ```cpp
 struct EnvironmentDesc {
-    EnvironmentMode mode;           // Texture, Color, None
-    TextureHandle   sourceTexture;  // HDR source texture (e.g. loaded from .hdr)
-    float           intensity = 1.0f;
-    bool            enableIBL = true;
+    EnvironmentMode   mode          = EnvironmentMode::Texture;
+    float             intensity     = 1.0f;   // applied to the source radiance before the IBL build
+    bool              enableIBL     = true;
+    bool              removeSunFromLighting = true;  // HDR skies: keep the sun visible, remove its disc from lighting
+    TextureHandle     sourceTexture = TextureHandle::Invalid();  // Texture mode: HDR source (e.g. .hdr)
+    ProceduralSkyDesc skyDesc       = {};     // ProceduralSky mode
 };
 ```
 
@@ -23,9 +25,13 @@ struct EnvironmentDesc {
 
 | Value | Meaning |
 |---|---|
-| `EnvironmentMode::Texture` | Use a HDR texture as the environment source |
-| `EnvironmentMode::Color` | Use a constant color as the environment |
+| `EnvironmentMode::Texture` | Use an HDR texture (equirectangular) as the environment source |
+| `EnvironmentMode::ProceduralSky` | Analytic sky from `skyDesc`: zenith/horizon/ground colors, sun direction, color, intensity and angular radius |
 | `EnvironmentMode::None` | No environment contribution |
+
+With `krom.h`: `Krom::CreateEnvironmentFromHDR(path, intensity, enableIBL)` followed by
+`Krom::SetActiveEnvironment(env)`. In the editor the environment is set per scene in the
+inspector.
 
 ---
 
@@ -63,12 +69,13 @@ The system is transparent to application code. `CreateEnvironment` and `SetActiv
 
 ## IBLBaker
 
-`IBLBaker` performs the actual baking work:
+`IBLBaker` performs the actual baking work **on the CPU**:
 
-- **Irradiance cubemap** — low-frequency diffuse integral over the hemisphere, stored as a cubemap
-- **Prefiltered environment cubemap** — specular contribution at multiple roughness levels, stored as a mip-chain cubemap
+- equirectangular → cubemap conversion
+- **Irradiance cubemap** — low-frequency diffuse integral over the hemisphere
+- **Prefiltered environment cubemap** — GGX-prefiltered specular contribution, one mip level per roughness step
 
-Both outputs use the `RGBA16F` format to balance precision and memory usage.
+Both outputs are packed as `RGBA16F` to balance precision and memory usage.
 
 Baked results are written to `.iblcache` files by `IBLCacheSerializer`. On subsequent runs, `IBLResourceLoader` reads the cache and bypasses the baking step entirely.
 
@@ -108,6 +115,9 @@ IBL data occupies fixed texture slots in the engine's shader binding model:
 
 These slots are reserved and must not be used by material parameter bindings.
 
+Local reflection probes (probes AddOn) add box-projected cubemaps per area on top of the
+global environment; they are bound through `TexSlots::FeatureCubeArray`.
+
 ---
 
 ## IBL flag in materials
@@ -143,7 +153,8 @@ The engine handles baking, caching, and shader binding transparently.
 
 ## Notes on performance
 
-- The initial bake is a GPU-side compute operation and is only performed once per unique source texture.
-- Baked results are cached to disk as `.iblcache`. Subsequent application runs load from cache and skip the bake entirely.
-- RGBA16F format keeps GPU memory usage low compared to RGBA32F while maintaining adequate HDR range for typical environment maps.
-- Changing the active environment mid-frame is supported but will stall the baking pipeline if the new environment has no cache entry yet.
+- The initial bake runs on the CPU and is only performed once per unique source (and settings). It takes noticeable time for large HDR images.
+- Baked results are cached to disk as `.iblcache` (folder: `RenderSystem::SetEnvironmentCacheDirectory`). Subsequent runs load from cache and skip the bake entirely; exported games ship the cache.
+- RGBA16F format keeps memory usage low compared to RGBA32F while maintaining adequate HDR range for typical environment maps.
+- Switching to an environment without a cache entry blocks until its bake is done.
+- The diffuse IBL term divides the irradiance by π (Lambert), the same as for local probes.

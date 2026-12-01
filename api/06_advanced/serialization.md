@@ -16,7 +16,26 @@ std::string json = serializer.SerializeToJson("Level01");
 fs.WriteText("saves/level01.json", json);
 ```
 
-`RegisterDefaultHandlers` registers serializers for all built-in components: `TransformComponent`, `WorldTransformComponent`, `NameComponent`, `MeshComponent`, `MaterialComponent`, `BoundsComponent`, `CameraComponent`, `LightComponent`, `ParentComponent`, `ChildrenComponent`, `ActiveComponent`.
+`RegisterDefaultHandlers` registers serializers for the **core** components only:
+`TransformComponent`, `ParentComponent`, `NameComponent`, `GuidComponent`,
+`TagComponent`, `ActiveComponent`, `VisibilityComponent`, `FolderComponent`,
+`BoundsComponent`, `OBBComponent`, `ColliderComponent`. World transforms and child lists
+are not stored — they are rebuilt from the parent links after loading.
+
+AddOn components are registered by their AddOn:
+
+```cpp
+addons::camera::RegisterCameraSerializationHandlers(serializer);
+addons::lighting::RegisterLightingSerializationHandlers(serializer);
+addons::mesh_renderer::RegisterMeshRendererSerializationHandlers(serializer);
+script::RegisterScriptSerializationHandlers(serializer);
+physics::RegisterPhysicsSerializationHandlers(serializer);
+// also: audio, particles, probes, post-process, prefab, editor
+```
+
+Each has a matching `Register…DeserializationHandlers(deserializer)`. Component types
+without a handler are skipped; the component meta of every type in a file must be
+registered in the world's `ComponentMetaRegistry`.
 
 ---
 
@@ -31,6 +50,17 @@ serializer.RegisterSerializer<HealthComponent>(
 ```
 
 The lambda receives a `JsonWriter` and the component value. It is called for every entity that carries the component.
+
+Further serializer options:
+
+```cpp
+serializer.SetEntityFilter([](EntityID id) { return !IsEditorOnly(id); });  // skip entities
+serializer.SetRootMetadataWriter([](serialization::JsonWriter& w) {          // extra root fields
+    w.WriteString("author", "me");
+});
+serializer.UnregisterSerializer<HealthComponent>();
+std::string one = serializer.SerializeComponent(entity, ComponentTypeID<HealthComponent>::Get());
+```
 
 ---
 
@@ -113,7 +143,13 @@ result.error             // error description
 result.entitiesRead      // entities created
 result.componentsRead    // components added
 result.entitiesSkipped   // entities in JSON that could not be reconstructed
+result.entityRemap       // original id (uint32) → new EntityID
 ```
+
+`DeserializeFromValue(root)` takes an already parsed `JsonValue`. Handlers can also be
+registered by type name: `RegisterHandler("HealthComponent", fn)` — that form's `fn`
+also receives the id remap table (`const std::unordered_map<uint32_t, EntityID>&`) to
+resolve entity references.
 
 ---
 

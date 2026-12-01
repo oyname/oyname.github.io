@@ -50,6 +50,9 @@ bool hasMesh          = world.Has<MeshComponent>(entity);
 
 // Remove
 world.Remove<MeshComponent>(entity);
+
+// Add or overwrite in one call
+world.SetComponent(entity, NameComponent{"Player"});
 ```
 
 > **Important:** `Add<T>()` migrates the entity to a new archetype. Any reference or pointer obtained before the call is invalidated. Always re-fetch via `Get<T>()` after structural mutations.
@@ -109,3 +112,18 @@ world.StructureVersion() // increments on every Add / Remove / Destroy
 ```
 
 `StructureVersion` can be used to detect whether the world layout has changed between frames — useful for cache invalidation in systems that cache query results.
+
+---
+
+## Other helpers
+
+```cpp
+// Every alive entity, regardless of its components
+world.ForEachAlive([](EntityID id) { /* ... */ });
+
+// Notified for every destroyed entity (e.g. to drop external references)
+world.SetEntityDestroyedCallback([](EntityID id) { /* ... */ });
+
+// The registry the world was built from
+const ecs::ComponentMetaRegistry& metas = world.GetComponentMetaRegistry();
+```

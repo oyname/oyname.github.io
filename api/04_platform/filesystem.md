@@ -81,6 +81,21 @@ fs.ListFiles("textures/", "*.png", files);
 
 ---
 
+## Paths and Unicode
+
+All path strings in KROM are **UTF-8**, also on Windows. Use the helpers in
+`core/PathUtf8.hpp` to convert between `std::string` and `std::filesystem::path` instead of
+`path.string()` / `path(str)`, which use the ANSI code page on Windows and break on
+non-ASCII folder names:
+
+```cpp
+std::filesystem::path p = engine::PathFromUtf8(utf8String);
+std::string s           = engine::PathToUtf8(p);         // native separators
+std::string g           = engine::PathToGenericUtf8(p);  // always '/'
+```
+
+---
+
 ## Injecting a custom filesystem
 
 Pass an `IFilesystem*` into systems that accept one. This is the standard pattern for replacing real file I/O in tests:

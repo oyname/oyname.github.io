@@ -8,11 +8,16 @@ AddOns extend the engine without modifying Core. A feature registers scene extra
 
 ## What an AddOn is
 
-An AddOn is a CMake library that links against `engine_core` and registers itself at startup via a static initializer. It can contribute:
+A feature AddOn is a CMake library that links against `engine_core` and exposes a
+`CreateXxxFeature()` factory; the application registers the feature explicitly (only
+backends register themselves statically). In `Register(FeatureRegistrationContext&)` it can
+contribute:
 
-- a **render pipeline** — a `Build()` function that adds passes to the RenderGraph
-- a **scene extraction step** — a function that reads ECS data and fills the `SceneSnapshot`
-- both of the above
+- a **render pipeline** (`IRenderPipeline` = `IRenderPipelineFeature`) — a `Build()` function that adds passes to the RenderGraph
+- a **scene extraction step** (`ISceneExtractionStep` = `IExtractionFeature`) — reads ECS data and writes proxies and per-feature frame data into the frame's `RenderSceneStorage`
+- a **frame constants contributor** (`IFrameConstantsContributor`) — writes per-frame shader values
+- a **pass contributor** (`IPassContributor`) — adds passes to the standard pipeline's graph
+- a **frame parameter block** (`RegisterFrameParameterBlock`) — claims slots in the shared `featureParams` area
 
 ---
 
@@ -23,8 +28,8 @@ An AddOn is a CMake library that links against `engine_core` and registers itsel
 
 class MyFeature final : public engine::renderer::IEngineFeature {
 public:
-    std::string_view GetName() const noexcept override { return "MyFeature"; }
-    FeatureID        GetID()   const noexcept override { return FeatureID{ 0xMY_HASH }; }
+    std::string_view GetName() const noexcept override { return "krom-myfeature"; }
+    FeatureID        GetID()   const noexcept override { return FeatureID::FromString("krom-myfeature"); }
 
     void Register(FeatureRegistrationContext& ctx) override {
         ctx.RegisterRenderPipeline(
@@ -73,7 +78,16 @@ public:
 };
 ```
 
-The `RenderPipelineBuildContext` provides everything the pipeline needs: the RenderGraph, backbuffer handles, viewport size, `ShaderRuntime`, `MaterialSystem`, and the per-frame constant buffer.
+The `RenderPipelineBuildContext` provides everything the pipeline needs: the RenderGraph,
+backbuffer handles, viewport size, the built `RenderQueue`, `ShaderRuntime`,
+`MaterialSystem`, the per-frame constant buffer, the default tonemap material, external
+callbacks, the registered pass contributors and the per-view toggles (bloom, AO, SSR,
+outline, depth prepass, scene output target). `RenderPipelineBuildResult` returns the
+`backbuffer` resource id.
+
+A pipeline whose own settings change the graph it builds overrides
+`GetStructureRevision()`: the value is part of the cached graph's key, so a change rebuilds
+the graph without a restart. `OnDeviceShutdown()` releases device objects.
 
 ---
 
@@ -135,11 +149,35 @@ Feature AddOns do not use static auto-registration, so the `krom_link_self_regis
 
 ---
 
+## Per-frame shader values: frame parameter blocks
+
+An AddOn that needs a few values in its shaders does not add fields to `FrameConstants`.
+The core reserves `featureParams`: 9 slots of 16 bytes at the end of the PerFrame buffer
+(`b0`, offset 2320, `packoffset(c145)`).
+
+```cpp
+inline constexpr renderer::FrameParameterBlockDesc kMyBlock{ "krom-myfeature", firstSlot, slotCount };
+
+void Register(FeatureRegistrationContext& ctx) override
+{
+    ctx.RegisterFrameParameterBlock(kMyBlock);   // rejected if out of range or overlapping
+}
+
+// in the IFrameConstantsContributor:
+WriteFrameParameterBlock(frameConstants, kMyBlock, myTriviallyCopyableStruct);
+```
+
+Shaders read the block through `#define`s on `featureParams[firstSlot]`. All nine slots are
+currently taken by the shipped features (0 GTAO, 1 probes, 2 shading, 3–4 contact shadows,
+5–6 shadow filter, 7 SSR, 8 surface cache); larger data belongs in a buffer of its own.
+
+---
+
 ## Feature dependencies
 
 ```cpp
 std::vector<FeatureID> GetDependencies() const noexcept override {
-    return { ForwardFeatureID };
+    return { FeatureID::FromString("krom-forward") };
 }
 ```
 

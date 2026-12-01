@@ -46,20 +46,24 @@ void DebugPrintSystem(const engine::ecs::World& world) {
 When systems run on background threads or during the render extraction pass, wrap the iteration in a read phase. This prevents concurrent structural mutations (`Add`, `Remove`, `DestroyEntity`) from occurring while the view is active.
 
 ```cpp
-void ExtractRenderData(const engine::ecs::World& world, RenderQueue& queue) {
+struct VisibleMesh { EntityID id; MeshHandle mesh; Mat4 world; };
+
+void CollectMeshes(const engine::ecs::World& world, std::vector<VisibleMesh>& out) {
     auto scope = world.ReadPhaseScope();
 
-    world.View<TransformComponent, MeshComponent, MaterialComponent>(
-        [&queue](EntityID id,
-                 const TransformComponent& t,
-                 const MeshComponent& m,
-                 const MaterialComponent& mat) {
-            queue.Push({ id, m.mesh, mat.material, t.worldMatrix });
+    world.View<WorldTransformComponent, MeshComponent>(
+        [&out](EntityID id,
+               const WorldTransformComponent& wt,
+               const MeshComponent& m) {
+            if (m.visible)
+                out.push_back({ id, m.mesh, wt.matrix });
         });
 }
 ```
 
 `ReadPhaseScope` is RAII — the phase is released when the scope object goes out of scope.
+The renderer's own extraction works the same way: it reads the world inside a read phase
+and copies what it needs into render-facing `RenderProxy` records.
 
 ---
 
@@ -93,10 +97,12 @@ bounds.Update(world);
 
 Systems have no built-in dependency graph. Order is determined by the call sequence in your update loop. If system B reads data that system A writes, call A before B.
 
-For deferred structural mutations (adding or removing components during iteration), use `EntityCommandBuffer` to batch changes and apply them after the view completes.
+For deferred structural mutations (adding or removing components during iteration), use
+`ecs::EntityCommandBuffer` (`ecs/EntityCommandBuffer.hpp`) to batch changes and apply them
+after the view completes.
 
 ```cpp
-EntityCommandBuffer cmds;
+ecs::EntityCommandBuffer cmds;
 
 world.View<HealthComponent>(
     [&cmds](EntityID id, const HealthComponent& hp) {
@@ -106,3 +112,30 @@ world.View<HealthComponent>(
 
 cmds.Commit(world);  // safe: outside the view
 ```
+
+Recorded commands: `CreateEntity(onCreated)`, `DestroyEntity(id)`,
+`AddComponent<T>(id, args...)`, `RemoveComponent<T>(id)`, `Custom(fn)`.
+`PendingCount()`, `Empty()` and `Clear()` inspect or drop the queue.
+
+---
+
+## The game frame in the runtime
+
+You only write your own update loop on the direct engine path. The `krom.h` runtime and
+*Play* in the editor run the built-in systems through `GameSimulation::RunFrame`
+(`addons/gameplay`) in a fixed order:
+
+```text
+game time (delta × time scale)
+your tick callback / registered systems
+scripts: OnUpdate, events, triggers, collisions
+fixed steps: OnFixedUpdate + physics
+animation
+scripts: OnLateUpdate
+TransformSystem, BoundsSystem
+audio, particles
+render
+```
+
+Systems added with `Krom::RegisterSystem` run in the "registered systems" slot, before the
+scripts.
