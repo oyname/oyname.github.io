@@ -424,7 +424,7 @@
     <!-- Sidebar -->
     <aside class="sidebar">
         <div class="sidebar-search">
-            <input type="text" id="searchInput" placeholder="Funktion suchen…" autocomplete="off">
+            <input type="text" id="searchInput" placeholder="Thema suchen…" autocomplete="off">
         </div>
         <nav class="sidebar-nav" id="sidebarNav">
             <div class="loading-msg">Lade Index…</div>
@@ -444,7 +444,7 @@
                     <polyline points="10 9 9 9 8 9"/>
                 </svg>
                 <h2>API Reference</h2>
-                <p>Wähle links eine Funktion oder Klasse aus, um die Dokumentation anzuzeigen.</p>
+                <p>Wähle links ein Thema aus – nach Editor-Nutzern, Wrapper-Nutzern und Engine-Entwicklern geordnet.</p>
             </div>
             <div id="mdContent" style="display:none"></div>
         </div>
@@ -456,6 +456,7 @@
 // ── Config ────────────────────────────────────────────────────────
 const INDEX_FILE   = 'api/index.md';   // Bearbeite diese Datei auf GitHub, um neue Einträge hinzuzufügen
 const DETAIL_DIR   = 'api/';           // Unterordner für die einzelnen Funktions-MD-Dateien
+const START_FILE   = 'api/start.md';   // Startseite ohne Auswahl (Wegweiser nach Zielgruppe)
 
 // ── Marked setup ──────────────────────────────────────────────────
 marked.setOptions({
@@ -475,29 +476,66 @@ const originalLinkRenderer = new marked.Renderer();
 const customRenderer = new marked.Renderer();
 
 customRenderer.link = function(href, title, text) {
-    // Internal cross-reference link (no extension, no http)
-    if (href && !href.startsWith('http') && !href.includes('.')) {
-        return `<a href="#${href}" class="internal-link" onclick="navigateTo('${href}');return false;">${text}</a>`;
+    // Links between the API pages are relative paths without extension,
+    // e.g. "quick_start", "../07_gameplay/scripts" or "../03_renderer/render_loop".
+    // They are resolved against the page being shown and opened in-page.
+    if (href && !/^[a-z]+:/i.test(href) && !href.startsWith('#')) {
+        const file = resolveApiLink(href);
+        if (file) {
+            return `<a href="#${fileToSlug(file)}" class="internal-link" onclick="loadEntry('${file}');return false;">${text}</a>`;
+        }
+    }
+    if (href && href.startsWith('#')) {
+        return `<a href="${href}">${text}</a>`;
     }
     return `<a href="${href}" target="_blank" rel="noopener">${text || href}</a>`;
 };
 
+// "api/07_gameplay/scripts.md" <-> "07_gameplay/scripts"
+function fileToSlug(file) {
+    return file.slice(DETAIL_DIR.length).replace(/\.md$/, '');
+}
+function slugToFile(slug) {
+    return DETAIL_DIR + slug + '.md';
+}
+
+// Resolves a relative link against the page currently shown. Returns null for
+// links that leave the api/ folder or point to non-markdown files.
+function resolveApiLink(href) {
+    const clean = href.split('#')[0];
+    if (!clean) return null;
+    const base  = new URL(currentFile || INDEX_FILE, 'https://krom.invalid/');
+    const url   = new URL(clean, base);
+    let path    = url.pathname.replace(/^\//, '');
+    if (!path.startsWith(DETAIL_DIR)) return null;
+    if (/\.[a-z0-9]+$/i.test(path) && !path.endsWith('.md')) return null;
+    if (!path.endsWith('.md')) path += '.md';
+    return path;
+}
+
 // ── State ─────────────────────────────────────────────────────────
-let currentEntry = null;
+let currentFile  = null;
 let indexData    = [];  // [{group, name, file}]
 
 // ── Parse index.md ────────────────────────────────────────────────
 function parseIndex(md) {
     const lines   = md.split('\n');
     const entries = [];
-    let currentGroup = 'General';
+    let section = 'General';
+    let currentGroup = section;
 
     for (const raw of lines) {
         const line = raw.trim();
 
-        // Group header: "# Window & Engine"
+        // Section header: "# Engine developers"
         if (line.startsWith('# ')) {
-            currentGroup = line.slice(2).trim();
+            section = line.slice(2).trim();
+            currentGroup = section;
+            continue;
+        }
+        // Sub-group: "## Renderer" -> "Engine developers › Renderer"
+        if (line.startsWith('## ')) {
+            currentGroup = section + ' › ' + line.slice(3).trim();
             continue;
         }
 
@@ -534,7 +572,7 @@ function buildSidebar(entries) {
 
         for (const item of items) {
             html += `<div class="nav-item" data-name="${item.name}" data-file="${item.file}"
-                          onclick="loadEntry('${item.name}', '${item.file}')">${item.name}</div>`;
+                          onclick="loadEntry('${item.file}')">${item.name}</div>`;
         }
 
         html += `</div></div>`;
@@ -563,18 +601,24 @@ function toggleGroup(id) {
 }
 
 // ── Load entry ────────────────────────────────────────────────────
-async function loadEntry(name, file) {
-    currentEntry = name;
+// file: path below the site root, e.g. "api/07_gameplay/scripts.md".
+// Pages that are not in index.md (reachable only through links) load as well.
+async function loadEntry(file) {
+    currentFile = file;
+    const entry = indexData.find(e => e.file === file);
+    const name  = entry ? entry.name : fileToSlug(file).split('/').pop();
 
-    // Update active state
+    // Update active state (a page may be listed in several groups)
+    let firstActive = null;
     document.querySelectorAll('.nav-item').forEach(el => {
-        el.classList.toggle('active', el.dataset.name === name);
+        const active = el.dataset.file === file;
+        el.classList.toggle('active', active);
+        if (active && !firstActive) firstActive = el;
     });
 
     // Ensure group is expanded
-    const activeItem = document.querySelector(`.nav-item[data-name="${name}"]`);
-    if (activeItem) {
-        const group = activeItem.closest('.nav-group');
+    if (firstActive) {
+        const group = firstActive.closest('.nav-group');
         if (group && group.classList.contains('collapsed')) {
             toggleGroup(group.id);
         }
@@ -588,15 +632,14 @@ async function loadEntry(name, file) {
     mdContent.innerHTML = `<div class="loading-msg">Lade ${name}…</div>`;
 
     // Update URL hash without scrolling
-    history.replaceState(null, '', '#' + name);
+    history.replaceState(null, '', '#' + fileToSlug(file));
 
     try {
         const res = await fetch(file);
         if (!res.ok) throw new Error(`Datei nicht gefunden: ${file}`);
         const md = await res.text();
 
-        // Find group for breadcrumb
-        const entry = indexData.find(e => e.name === name);
+        // Group for breadcrumb
         const group = entry ? entry.group : '';
 
         const html = marked.parse(md, { renderer: customRenderer });
@@ -619,9 +662,8 @@ async function loadEntry(name, file) {
 }
 
 // ── Navigate by name (for cross-links) ───────────────────────────
-function navigateTo(name) {
-    const entry = indexData.find(e => e.name === name);
-    if (entry) loadEntry(entry.name, entry.file);
+function navigateTo(slug) {
+    loadEntry(slugToFile(slug));
 }
 
 // ── Search ────────────────────────────────────────────────────────
@@ -652,13 +694,14 @@ async function loadDefault() {
     mdContent.style.display = 'block';
 
     try {
-        const res = await fetch('news/apireferencenews.md');
+        const res = await fetch(START_FILE);
 
         if (!res.ok) {
             throw new Error(`HTTP ${res.status} - ${res.statusText}`);
         }
 
         const md = await res.text();
+        currentFile = START_FILE;   // relative links on the start page resolve against api/
         const html = marked.parse(md, { renderer: customRenderer });
 
         mdContent.innerHTML = `
@@ -690,10 +733,12 @@ async function init() {
         buildSidebar(indexData);
 
         // Check URL hash for direct link
-        const hash = window.location.hash.slice(1);
+        // Hash is the page path ("#07_gameplay/scripts"); old links used the
+        // display name ("#World"), which still works for unique names.
+        const hash = decodeURIComponent(window.location.hash.slice(1));
         if (hash) {
-            const entry = indexData.find(e => e.name === hash);
-            if (entry) loadEntry(entry.name, entry.file);
+            const byName = indexData.find(e => e.name === hash);
+            loadEntry(byName ? byName.file : slugToFile(hash));
         } else {
             loadDefault();
         }
